@@ -21,9 +21,26 @@ from pygsti.modelpacks import smq1Q_XYI, smq2Q_XYICNOT
 from pygsti.modelmembers.operations import ComposedOp, EmbeddedOp, FullTPOp
 from pygsti.modelmembers.povms import ComputationalBasisPOVM
 from pygsti.modelmembers.instruments import Instrument, TPInstrument
+from pygsti.evotypes import Evotype
 from pygsti.protocols import gst
 from pygsti.protocols.protocol import ProtocolData
 from pygsti.tools import two_delta_logl
+
+
+# Without pyGSTi's compiled extensions, MapForwardSimulator cannot build a layout for a circuit
+# with an instrument layer, or for a model with a parameter interposer (#997). The testers below
+# that compare it with the other simulators on such models are expected to fail there. The
+# marks are strict, and name the exception, so that they have to come off once that is fixed.
+NO_COMPILED_EXTENSIONS = Evotype.default_evotype == 'densitymx_slow'
+
+xfail_map_layout_of_instrument = pytest.mark.xfail(
+    NO_COMPILED_EXTENSIONS, strict=True, raises=ValueError,
+    reason='#997: without compiled extensions, MapForwardSimulator cannot lay out an instrument layer')
+
+xfail_map_layout_with_interposer = pytest.mark.xfail(
+    NO_COMPILED_EXTENSIONS, strict=True, raises=TypeError,
+    reason='#997: without compiled extensions, MapForwardSimulator cannot lay out a model with a '
+           'parameter interposer')
 
 
 class AbstractForwardSimTester(BaseCase):
@@ -493,6 +510,8 @@ class InstrumentForwardSimConsistencyTester(ForwardSimConsistencyTester):
     circuits containing a noisy Instrument layer, including a circuit with two Iz layers
     (GitHub issue 607)."""
 
+    pytestmark = xfail_map_layout_of_instrument
+
     PROBS_TOL = 1e-12
     JACS_TOL = 1e-9
 
@@ -504,6 +523,8 @@ class InstrumentForwardSimConsistencyTester(ForwardSimConsistencyTester):
 class TPInstrumentForwardSimConsistencyTester(ForwardSimConsistencyTester):
     """Like InstrumentForwardSimConsistencyTester, but the 'Iz' instrument is a TPInstrument, so
     its members are TPInstrumentOp objects (GitHub issue 607)."""
+
+    pytestmark = xfail_map_layout_of_instrument
 
     PROBS_TOL = 1e-12
     JACS_TOL = 1e-9
@@ -518,6 +539,8 @@ class CPTRInstrumentForwardSimConsistencyTester(ForwardSimConsistencyTester):
     built via Instrument.from_effects on a CPTPLND-parameterized model (GitHub issue 607). The
     effects are interior, where RootConjOperator's derivative is exact, so the Jacobian tolerance
     matches the other Lindblad Testers (whose floor is the Map simulators' finite differences)."""
+
+    pytestmark = xfail_map_layout_of_instrument
 
     PROBS_TOL = 1e-12
     JACS_TOL = 1e-9
@@ -1260,6 +1283,20 @@ def _fogi_model_and_circuits():
     model.from_vector(v + 0.02 * np.random.default_rng(1).standard_normal(v.size))
     circuits = ForwardSimConsistencyTester.standard_lsgst_circuits(model, max_lengths=(2,))
     return model, circuits
+
+
+class ParameterInterposerForwardSimConsistencyTester(ForwardSimConsistencyTester):
+    """End-to-end check that TorchForwardSimulator agrees with the other forward simulators on a
+    model with a parameter interposer."""
+
+    pytestmark = xfail_map_layout_with_interposer
+
+    PROBS_TOL = 1e-12
+    JACS_TOL = 1e-9
+
+    def build_helper(self):
+        model, circuits = _fogi_model_and_circuits()
+        return ForwardSimTestHelper(model, self.standard_sims(), circuits)
 
 
 @pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
