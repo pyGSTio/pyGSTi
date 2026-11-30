@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import Tuple, Optional, Dict, Any, Type, TYPE_CHECKING
 from pygsti.modelmembers.torchable import Torchable
 from pygsti.forwardsims.forwardsim import ForwardSimulator
-from pygsti.forwardsims.torchfwdsim_plan import TorchEvalPlan
+from pygsti.forwardsims.torchfwdsim_plan import TorchEvalPlan, MemberColumns, member_columns
 
 if TYPE_CHECKING:
     from pygsti.baseobjs.label import Label
@@ -83,6 +83,7 @@ class StatelessModelCircuitStore:
     param_metadata   : list[tuple[Label, Type[Torchable], tuple[Any,...]]]
     free_param_sizes : list[int]
     params_dim       : int
+    param_columns    : list[MemberColumns]
 
 
     def __init__(self, model: ExplicitOpModel, layout: CircuitOutcomeProbabilityArrayLayout, dtype: torch.dtype, device: torch.device):
@@ -161,45 +162,67 @@ class StatelessModelCircuitStore:
 
         self.params_dim = 0
         self.free_param_sizes = []
+        self.param_columns = []
         self.default_to_reverse_ad = False
         # ^ Those are set in get_free_params
+        self._param_columns_key = None
+        # ^ The members' parameter indices that self.param_columns was built from, so that
+        #   get_free_params only rebuilds it (and its device Tensors) when they change.
         return
     
     def get_free_params(self, model: ExplicitOpModel, dtype: torch.dtype, device: torch.device) -> Tuple[torch.Tensor]:
         """
         Return a tuple of Tensors that encode the states of the provided model's ModelMembers
         (where "state" in meant the sense of  object-oriented programming).
-        
+
+        There is one Tensor per ModelMember, holding that member's own parameter vector. Members
+        need not own disjoint, consecutive blocks of the model's parameter vector: an
+        ExplicitOpModel can hold one operation per circuit layer, with the gates that make up
+        those layers (and so their parameters) shared between them. A parameter that several
+        members share appears in each of their Tensors. This function also sets
+        `self.param_columns`, which records where every member's parameters sit in the model's
+        parameter vector, and `self.params_dim`, the length of that vector. (For a model with a
+        parameter interposer, "the model's parameter vector" here and in the other methods of
+        this class means its vector of *operation* parameters, which is what members hold;
+        TorchForwardSimulator converts to the model's own parameters afterwards.)
+
         We compare the labels of the input model's ModelMembers to those of the model provided
         to StatelessModelCircuitStore.__init__(...). We raise an error if an inconsistency is detected.
         """
         torch = _import_torch()
+        interposer = getattr(model, 'param_interposer', None)
+        params_dim = model.num_params if interposer is None else interposer.num_op_params
+        # ^ Members index into the vector of *operation* parameters, which is the model's own
+        #   parameter vector unless the model has a parameter interposer. Asking for num_params
+        #   also has the model settle its parameter indices before we read them below.
         free_params = []
         free_param_sizes = []
-        prev_idx = 0
+        param_indices = []
         for i, (lbl, obj) in enumerate(model._iter_parameterized_objs()):
-            gpind = obj.gpindices_as_array()
-            vec = obj.to_vector()
-            vec_size = vec.size
-            vec = torch.from_numpy(vec)
-            if vec_size > 0:
-                assert gpind[0] == prev_idx and gpind[-1] == prev_idx + vec_size - 1
-                # ^ We should have gpind = (prev_idx, prev_idx + 1, ..., prev_idx + vec.size - 1).
-                #   That assert checks a cheap necessary condition that this holds.
-            # ^ A 0-parameter member (e.g. ComputationalBasisPOVM) has an empty gpindices array, so
-            #   there is nothing to check; we still append its empty tensor below so that free_params
-            #   stays aligned with param_metadata.
-            prev_idx += vec_size
             if self.param_metadata[i][0] != lbl:
                 message = """
                 The structure of the model's parameterizered objects provided to `get_free_params`
                 differs from that of the model passed to `__init__`.
                 """
                 raise ValueError(message)
-            vec = vec.to(dtype=dtype, device=device)
+            gpind = obj.gpindices_as_array()
+            vec = obj.to_vector()
+            vec_size = vec.size
+            assert gpind.size == vec_size, \
+                f"{lbl} has {vec_size} parameters but {gpind.size} parameter indices."
+            # ^ A 0-parameter member (e.g. ComputationalBasisPOVM) has an empty gpindices array;
+            #   we still append its empty tensor below so that free_params stays aligned with
+            #   param_metadata.
+            vec = torch.from_numpy(vec).to(dtype=dtype, device=device)
             free_params.append(vec)
             free_param_sizes.append(vec_size)
-        self.params_dim = prev_idx
+            param_indices.append(gpind)
+
+        key = (params_dim, str(device), tuple(ind.tobytes() for ind in param_indices))
+        if key != self._param_columns_key:
+            self.param_columns = member_columns(param_indices, params_dim, device)
+            self._param_columns_key = key
+        self.params_dim = params_dim
         self.free_param_sizes = free_param_sizes
         self.default_to_reverse_ad = self.outcome_probs_dim < self.params_dim
         return tuple(free_params)
@@ -272,10 +295,24 @@ class StatelessModelCircuitStore:
         rule with an explicitly-derived expression for the derivative of a circuit's outcome
         probabilities with respect to the dense superoperators. See
         :mod:`pygsti.forwardsims.torchfwdsim_plan`.
+
+        The columns are the model's parameters, laid out as `self.param_columns` says, which
+        :meth:`get_free_params` sets. Where ModelMembers share a parameter, its column is the
+        derivative with respect to that one parameter, i.e. the sum of the derivatives with
+        respect to each member's copy of it. That is what distinguishes this from
+        ``jacfwd(circuit_probs_from_free_params)``, which treats the copies as independent inputs.
+        (If `get_free_params` has not been called, each member is taken to own the next block of
+        columns, which is the layout of a model whose members share nothing.)
         """
-        num_params = sum(int(fp.numel()) for fp in free_params)
-        return self.eval_plan.jacobian(free_params, self.model_dim, num_params,
-                                       probs_out=probs_out)
+        if not self.param_columns:
+            num_params = sum(int(fp.numel()) for fp in free_params)
+            return self.eval_plan.jacobian(free_params, self.model_dim, num_params,
+                                           probs_out=probs_out)
+        if len(self.param_columns) != len(free_params):
+            raise ValueError("`free_params` does not match this store's parameter layout; "
+                             "it should be the output of `get_free_params`.")
+        return self.eval_plan.jacobian(free_params, self.model_dim, self.params_dim,
+                                       probs_out=probs_out, param_columns=self.param_columns)
 
 
     def circuit_probs_from_free_params(self, *free_params: Tuple[torch.Tensor], enable_backward=False) -> torch.Tensor:
@@ -287,6 +324,12 @@ class StatelessModelCircuitStore:
         If you want to call PyTorch's .backward() on the returned Tensor (or a function of that Tensor), then
         you should set enable_backward=True. Keep the default value of enable_backward=False in all other
         situations, including when using PyTorch's jacrev function.
+
+        Each element of free_params is one ModelMember's parameter vector. If ModelMembers share
+        parameters, then differentiating this function gives derivatives with respect to each
+        member's copy of a shared parameter; add them up according to `self.param_columns` to get
+        the derivative with respect to the model's parameter, or use
+        :meth:`circuit_jacobian_from_free_params`, which does that.
         """
         if enable_backward:
             for fp in free_params:
@@ -477,6 +520,15 @@ class TorchForwardSimulator(ForwardSimulator):
             probs_out = torch.empty(smcs.outcome_probs_dim, dtype=self.dtype, device=self.device)
 
         J_val = smcs.circuit_jacobian_from_free_params(free_params, probs_out=probs_out)
+        interposer = getattr(self.model, 'param_interposer', None)
+        if interposer is not None:
+            # J_val is the derivative with respect to the *operation* parameters, the ones the
+            # model's members hold. The model's own parameters sit behind the interposer (as for
+            # a FOGI-reparameterized model), so apply the chain rule:
+            #   d(probs)/d(model params) = d(probs)/d(op params) @ d(op params)/d(model params)
+            d_op_params = torch.as_tensor(interposer.deriv_op_params_wrt_model_params(),
+                                          dtype=self.dtype, device=self.device)
+            J_val = J_val @ d_op_params
         _copy_to_numpy(J_val, array_to_fill[:smcs.outcome_probs_dim, :])
         if probs_out is not None:
             _copy_to_numpy(probs_out, pr_array_to_fill[:smcs.outcome_probs_dim])

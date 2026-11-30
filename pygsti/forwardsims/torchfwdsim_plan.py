@@ -52,6 +52,15 @@ matrix-matrix product. Both map perfectly onto a GPU.
 
 The result is a Jacobian computed in a few hundred kernel launches instead of ~10^5 * n_params.
 
+**Members may share parameters.** The column of the Jacobian that a modelmember's k-th parameter
+belongs to is that parameter's index in the *model's* parameter vector. Usually each member owns
+a contiguous run of those indices, and its block is written with one slice assignment. Nothing
+requires that, though: an ``ExplicitOpModel`` can hold one operation per circuit layer, built by
+composing gates that several layers have in common, and then the layers' parameters overlap.
+:class:`MemberColumns` records where each member's parameters sit, and blocks that land on shared
+columns are added rather than assigned -- the derivative with respect to a shared parameter is the
+sum of the contributions made through every member that depends on it.
+
 Relation to :class:`~pygsti.layouts.prefixtable.PrefixTable`
 ------------------------------------------------------------
 :class:`MapForwardSimulator` exploits the same prefix redundancy through a ``PrefixTable``, which
@@ -78,6 +87,86 @@ from pygsti.tools._static_tls import import_torch as _import_torch
 # Cap on the temporary that holds a batch of outer products while a scatter-add accumulates the
 # "A" tensor.  Chosen so the temporary stays well inside a GPU's memory even for large d.
 _OUTER_PRODUCT_CHUNK_BYTES = 1 << 28  # 256 MiB
+
+
+class MemberColumns:
+    """
+    Where one modelmember's parameters sit in the model's parameter vector, which is also where
+    its block of the Jacobian goes.
+
+    Attributes
+    ----------
+    index : slice or torch.Tensor
+        Column `index[k]` of the Jacobian holds derivatives with respect to the member's k-th
+        parameter. A slice when the member's parameters are a contiguous, increasing run of
+        model-parameter indices (the common case, and the cheap one to write); otherwise a 1-D
+        long Tensor on the plan's device.
+
+    num : int
+        How many parameters the member has.
+
+    shared : bool
+        Whether another member (or, degenerately, this one) also writes to any of these columns.
+        Shared columns have to be accumulated into; unshared ones can simply be assigned.
+    """
+
+    __slots__ = ('index', 'num', 'shared')
+
+    def __init__(self, index, num: int, shared: bool):
+        self.index = index
+        self.num = int(num)
+        self.shared = bool(shared)
+
+    def __repr__(self):
+        where = (f"{self.index.start}:{self.index.stop}" if isinstance(self.index, slice)
+                 else f"<{self.num} indices>")
+        return f"MemberColumns({where}, shared={self.shared})"
+
+
+def member_columns(member_param_indices: Sequence[_np.ndarray], num_params: int,
+                   device) -> List[MemberColumns]:
+    """
+    Build the :class:`MemberColumns` of every modelmember from the members' model-parameter
+    indices (``member.gpindices_as_array()``), given in the same order as the plan's members.
+
+    `num_params` is the length of the parameter vector those indices point into.
+    """
+    torch = _import_torch()
+    uses = _np.zeros(num_params, dtype=_np.int64)
+    arrays = []
+    for inds in member_param_indices:
+        inds = _np.asarray(inds, dtype=_np.int64).reshape(-1)
+        if inds.size and (inds.min() < 0 or inds.max() >= num_params):
+            raise ValueError(
+                f"A modelmember's parameter indices span [{inds.min()}, {inds.max()}], which is "
+                f"outside the model's {num_params} parameters.")
+        _np.add.at(uses, inds, 1)   # add.at, so that a repeat *within* one member counts as sharing
+        arrays.append(inds)
+
+    columns = []
+    for inds in arrays:
+        n = inds.size
+        if n == 0:
+            columns.append(MemberColumns(slice(0, 0), 0, False))
+            continue
+        shared = bool((uses[inds] > 1).any())
+        start = int(inds[0])
+        if _np.array_equal(inds, _np.arange(start, start + n)):
+            index = slice(start, start + n)
+        else:
+            index = torch.as_tensor(inds, dtype=torch.long, device=device)
+        columns.append(MemberColumns(index, n, shared))
+    return columns
+
+
+def _contiguous_member_columns(sizes: Sequence[int]) -> List[MemberColumns]:
+    """Columns for members that own consecutive, disjoint blocks, in member order."""
+    columns = []
+    col = 0
+    for n in sizes:
+        columns.append(MemberColumns(slice(col, col + n), n, False))
+        col += n
+    return columns
 
 
 class _SequenceDag:
@@ -423,44 +512,54 @@ class TorchEvalPlan:
 
     # -- Jacobian -----------------------------------------------------------------------------
 
-    def member_derivatives(self, free_params, num_params):
+    def member_derivatives(self, free_params, num_params, param_columns=None):
         """
         ``(torch_bases, derivs)``: each modelmember's dense torch_base, and its derivative with
-        respect to that member's own parameters together with the member's column block.
+        respect to that member's own parameters together with the member's :class:`MemberColumns`.
+
+        `param_columns` gives the :class:`MemberColumns` of each member, in the order of
+        `free_params`; see :func:`member_columns`. Left as None, each member is taken to own the
+        next ``val.numel()`` columns, which is only right for a model whose members share no
+        parameters and are laid out in order.
 
         This is the only autodiff in the Jacobian, and its cost depends on the model, not on how
         many circuits are being simulated.
         """
+        if param_columns is None:
+            param_columns = _contiguous_member_columns([int(val.numel()) for val in free_params])
+            assert sum(c.num for c in param_columns) == num_params, \
+                (sum(c.num for c in param_columns), num_params)
+        assert len(param_columns) == len(free_params), (len(param_columns), len(free_params))
+
         torch_bases: Dict[Any, "torch.Tensor"] = {}
-        derivs: Dict[Any, Tuple[Any, "torch.Tensor", slice]] = {}
-        col = 0
+        derivs: Dict[Any, Tuple[Any, "torch.Tensor", MemberColumns]] = {}
         for i, val in enumerate(free_params):
             label, type_handle, sld = self.param_metadata[i]
             base, jac = _member_value_and_jacobian(type_handle, sld, val,
                                                    out_numel=self._member_out_numel[i])
             self._member_out_numel[i] = base.numel()
             torch_bases[label] = base
-            cols = slice(col, col + val.numel())
-            col += val.numel()
+            cols = param_columns[i]
+            assert cols.num == val.numel(), (label, cols.num, val.numel())
             derivs[label] = (base, jac, cols)
             expansions = self.instrument_expansions.get(label)
             if expansions is not None:
                 for j, expanded in enumerate(expansions):
                     torch_bases[expanded] = base[j]
                     derivs[expanded] = (base[j], jac[j], cols)
-        assert col == num_params, (col, num_params)
         return torch_bases, derivs
 
-    def jacobian(self, free_params, dim, num_params, out=None, probs_out=None):
+    def jacobian(self, free_params, dim, num_params, out=None, probs_out=None, param_columns=None):
         """
         The ``(num_elements, num_params)`` Jacobian of the outcome probabilities.
 
         `free_params` is the per-modelmember tuple produced by
-        ``StatelessModelCircuitStore.get_free_params``. The dense superoperators and their
-        derivatives with respect to the modelmember's own parameters are computed here (by
-        autodiff, per modelmember); everything downstream is explicit linear algebra.
+        ``StatelessModelCircuitStore.get_free_params``, and `param_columns` says which columns
+        each member's parameters occupy (see :meth:`member_derivatives`). The dense superoperators
+        and their derivatives with respect to the modelmember's own parameters are computed here
+        (by autodiff, per modelmember); everything downstream is explicit linear algebra.
         """
-        torch_bases, derivs = self.member_derivatives(free_params, num_params)
+        torch_bases, derivs = self.member_derivatives(free_params, num_params, param_columns)
         return self.jacobian_from_derivatives(torch_bases, derivs, dim, num_params,
                                               out=out, probs_out=probs_out)
 
@@ -517,11 +616,32 @@ class TorchEvalPlan:
                 probs_out[g.out_rows] = dense[g.dense_rows]
 
         def write(cols, block):
-            """Write a (n_dense, n_cols) block into the right rows/columns of `out`."""
+            """
+            Put a (n_dense, cols.num) block into this group's rows and the member's columns of
+            `out`. `out` starts at zero and each member writes once per group, so a block on
+            columns no other member touches is assigned; one on shared columns is added to
+            whatever the other members put there.
+            """
+            idx = cols.index
+            cols_are_slice = isinstance(idx, slice)
             if g.contiguous_out:
-                out[g.out_slice, cols] = block
+                rows = g.out_slice
             else:
-                out[g.out_rows, cols] = block.index_select(0, g.dense_rows)
+                rows = g.out_rows
+                block = block.index_select(0, g.dense_rows)
+            if not cols.shared:
+                if g.contiguous_out or cols_are_slice:
+                    out[rows, idx] = block
+                else:
+                    out[rows[:, None], idx[None, :]] = block
+            elif g.contiguous_out and cols_are_slice:
+                out[rows, idx] += block
+            elif g.contiguous_out:
+                out[rows].index_add_(1, idx, block)        # out[rows] is a view: rows is a slice
+            elif cols_are_slice:
+                out[:, idx].index_add_(0, rows, block)     # out[:, idx] is a view: idx is a slice
+            else:
+                out.index_put_((rows[:, None], idx[None, :]), block, accumulate=True)
 
         # --- gate blocks: A_g . (dM_g / dtheta) ------------------------------------------------
         # Instrument members share a column block, so accumulate per member label first.
@@ -532,7 +652,7 @@ class TorchEvalPlan:
         eff_arange = torch.arange(n_eff, dtype=torch.long, device=device)
         for member, ops in by_member.items():
             cols = derivs[member][2]
-            n_v = cols.stop - cols.start
+            n_v = cols.num
             if n_v == 0:
                 continue
             block = None
@@ -546,7 +666,7 @@ class TorchEvalPlan:
         # --- prep block: L_0 . (d rho / d theta) -----------------------------------------------
         for prep_label, circ_idx in g.circuits_by_prep.items():
             _, jac, cols = derivs[prep_label]
-            n_v = cols.stop - cols.start
+            n_v = cols.num
             if n_v == 0:
                 continue
             if g.all_circuits_share_one_prep:
@@ -561,7 +681,7 @@ class TorchEvalPlan:
 
         # --- POVM block: R_L contracted with (d E / d theta) ------------------------------------
         _, jac, cols = derivs[g.povm_label]
-        n_v = cols.stop - cols.start
+        n_v = cols.num
         if n_v > 0:
             w = jac.reshape(n_eff, dim, n_v)
             block = torch.einsum('ca,ean->cen', r_end, w).reshape(n_dense, n_v)
