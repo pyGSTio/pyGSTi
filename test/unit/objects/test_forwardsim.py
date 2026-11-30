@@ -18,7 +18,7 @@ from ..modelmembers.test_instrument import z_measurement_projectors
 
 from pygsti.data import DataSet, simulate_data
 from pygsti.modelpacks import smq1Q_XYI, smq2Q_XYICNOT
-from pygsti.modelmembers.operations import EmbeddedOp, FullTPOp
+from pygsti.modelmembers.operations import ComposedOp, EmbeddedOp, FullTPOp
 from pygsti.modelmembers.povms import ComputationalBasisPOVM
 from pygsti.modelmembers.instruments import Instrument, TPInstrument
 from pygsti.protocols import gst
@@ -919,3 +919,361 @@ def test_torch_plan_scattered_output_rows_jacobian():
         for idx, outcome in zip(all_idx[inds], outcomes):
             assert abs(P[idx] - ref_P[c][outcome]) < 1e-12
             assert np.allclose(J[idx], ref_J[c][outcome], atol=1e-9)
+
+
+# --------------------------------------------------------------------------------------------
+# ModelMembers that share parameters (MemberColumns in pygsti/forwardsims/torchfwdsim_plan.py)
+# --------------------------------------------------------------------------------------------
+
+def _noisy_embedded_1q_tp(state_space, qubit, rng, scale=0.05):
+    mx = np.eye(4)
+    mx[1:, :] += scale * rng.standard_normal((3, 4))
+    return EmbeddedOp(state_space, [qubit], FullTPOp(mx, basis='pp'))
+
+
+def _shared_layer_model():
+    """A noisy 2-qubit model that has an operation for each of several whole circuit *layers*,
+    built by composing gates that are operations of the model in their own right. A layer's
+    parameters are therefore its gates' parameters, shared with those gates and with every other
+    layer that uses them. This is how an ExplicitOpModel represents a crosstalk-free model once
+    its layers have been built ahead of time.
+
+    Returns the model and a dict of the layer labels, keyed by how each layer's parameters sit in
+    the model's parameter vector.
+    """
+    model = smq2Q_XYICNOT.target_model('full TP').depolarize(op_noise=0.03, spam_noise=0.02)
+    ss = model.state_space
+    rng = np.random.default_rng(1863)
+    for name, q in (('Gxpi2', 1), ('Gypi2', 1), ('Gxpi2', 0), ('Gypi2', 0)):
+        model.operations[L(name, q)] = _noisy_embedded_1q_tp(ss, q, rng)
+    op = model.operations
+
+    layers = {
+        # Gypi2:1 and Gxpi2:0 were allocated one after the other: shared, contiguous columns.
+        'contiguous': L([L('Gxpi2', 0), L('Gypi2', 1)]),
+        # Gxpi2:1 and Gypi2:0 were not: shared, scattered columns.
+        'scattered': L([L('Gypi2', 0), L('Gxpi2', 1)]),
+        # One gate of the model and one that belongs to this layer alone.
+        'partly private': L([L('Gxpi2', 0), L('Gprivate', 1)]),
+    }
+    op[layers['contiguous']] = ComposedOp([op[L('Gxpi2', 0)], op[L('Gypi2', 1)]])
+    op[layers['scattered']] = ComposedOp([op[L('Gypi2', 0)], op[L('Gxpi2', 1)]])
+    op[layers['partly private']] = ComposedOp([op[L('Gxpi2', 0)], _noisy_embedded_1q_tp(ss, 1, rng)])
+    model._clean_paramvec()
+    return model, layers
+
+
+def _shared_layer_circuits(layers):
+    cnot = L('Gcnot', (0, 1))
+    ll = (0, 1)
+    return [
+        Circuit([layers['contiguous'], cnot, L('Gxpi2', 0)], line_labels=ll),
+        Circuit([L('Gypi2', 1), layers['contiguous'], layers['contiguous']], line_labels=ll),
+        Circuit([layers['scattered'], cnot, layers['contiguous']], line_labels=ll),
+        Circuit([layers['partly private'], L('Gxpi2', 1), cnot, layers['scattered']], line_labels=ll),
+        Circuit([L('Gxpi2', 1), cnot], line_labels=ll),
+        Circuit([layers['partly private']], line_labels=ll),
+        Circuit([], line_labels=ll),
+    ]
+
+
+class SharedParameterLayersForwardSimConsistencyTester(ForwardSimConsistencyTester):
+    """End-to-end check that TorchForwardSimulator agrees with the other forward simulators on a
+    model whose operations share parameters: whole-layer operations composed from the model's
+    own gates."""
+
+    PROBS_TOL = 1e-12
+    JACS_TOL = 1e-9
+
+    def build_helper(self):
+        model, layers = _shared_layer_model()
+        return ForwardSimTestHelper(model, self.standard_sims(), _shared_layer_circuits(layers))
+
+
+@pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
+def test_torch_member_columns():
+    """member_columns turns each member's model-parameter indices into where its Jacobian block
+    goes: a slice for a contiguous increasing run, an index Tensor otherwise, and a flag for
+    columns that more than one member writes."""
+    import torch
+    from pygsti.forwardsims.torchfwdsim_plan import member_columns
+
+    cols = member_columns([np.arange(0, 3), np.array([], dtype=int), np.arange(3, 7),
+                           np.array([3, 4, 9, 10]), np.array([8, 7])], 11, 'cpu')
+    assert [c.num for c in cols] == [3, 0, 4, 4, 2]
+    assert cols[0].index == slice(0, 3) and not cols[0].shared
+    assert cols[1].index == slice(0, 0) and not cols[1].shared
+    assert cols[2].index == slice(3, 7) and cols[2].shared          # 3 and 4 are also in cols[3]
+    assert torch.equal(cols[3].index, torch.tensor([3, 4, 9, 10])) and cols[3].shared
+    assert torch.equal(cols[4].index, torch.tensor([8, 7])) and not cols[4].shared   # not increasing
+
+    # A repeat inside one member has to be accumulated just like a repeat between members.
+    assert member_columns([np.array([2, 2, 3])], 4, 'cpu')[0].shared
+
+    with pytest.raises(ValueError):
+        member_columns([np.arange(2, 5)], 4, 'cpu')
+
+
+@pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
+def test_torch_layers_sharing_gate_parameters():
+    """A model can hold an operation per circuit layer whose parameters are those of the gates the
+    layer is composed of. The Jacobian column of a gate parameter then collects a contribution
+    from the gate's own operation and from every layer built on it."""
+    import torch
+    from pygsti.forwardsims.torchfwdsim_plan import MemberColumns
+    model, layers = _shared_layer_model()
+    circuits = _shared_layer_circuits(layers)
+
+    # The layers do share: the model has fewer parameters than its members have between them,
+    # and each kind of column layout that the plan distinguishes is present.
+    member_sizes = sum(obj.num_params for _, obj in model._iter_parameterized_objs())
+    assert member_sizes > model.num_params
+
+    model.sim = TorchForwardSimulator(dtype=torch.float64)
+    layout = model.sim.create_layout(circuits, array_types=('ep',))
+    store = model.sim._circuit_store(layout)
+    store.get_free_params(model, torch.float64, store.device)
+    assert store.params_dim == model.num_params
+    columns = {lbl: col for (lbl, _, _), col in zip(store.param_metadata, store.param_columns)}
+    assert all(isinstance(c, MemberColumns) for c in columns.values())
+    assert isinstance(columns[layers['contiguous']].index, slice) and columns[layers['contiguous']].shared
+    assert not isinstance(columns[layers['scattered']].index, slice) and columns[layers['scattered']].shared
+    assert not isinstance(columns[layers['partly private']].index, slice)
+    assert columns[L('Gxpi2', 0)].shared and columns[L('Gypi2', 0)].shared
+    assert isinstance(columns[L('Gcnot', (0, 1))].index, slice) and not columns[L('Gcnot', (0, 1))].shared
+
+    ref_P, ref_J = _dprobs_in_canonical_order(model, circuits, MatrixForwardSimulator())
+    P, J = _dprobs_in_canonical_order(model, circuits, TorchForwardSimulator(dtype=torch.float64))
+    assert np.allclose(P, ref_P, atol=1e-12)
+    assert np.allclose(J, ref_J, atol=1e-9)
+
+    # Replacing each layer by its gates, one after another, is the same circuit with the same
+    # parameters, so it has the same Jacobian -- but none of it now arrives through a layer.
+    gates_of = {layers['contiguous']: [L('Gxpi2', 0), L('Gypi2', 1)],
+                layers['scattered']: [L('Gypi2', 0), L('Gxpi2', 1)]}
+    uses_private = [any(lbl == layers['partly private'] for lbl in c) for c in circuits]
+    unrolled = [Circuit([g for lbl in c for g in gates_of.get(lbl, [lbl])], line_labels=(0, 1))
+                for c, skip in zip(circuits, uses_private) if not skip]
+    keep = np.repeat(~np.array(uses_private), 4)     # 4 outcomes per circuit
+    P2, J2 = _dprobs_in_canonical_order(model, unrolled, TorchForwardSimulator(dtype=torch.float64))
+    assert np.allclose(P2, P[keep], atol=1e-12)
+    assert np.allclose(J2, J[keep], atol=1e-12)
+
+
+@pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
+def test_torch_shared_parameters_scattered_output_rows():
+    """Shared columns have to be accumulated into even when a dataset-built layout scatters the
+    plan's rows (see test_torch_plan_scattered_output_rows_jacobian)."""
+    import torch
+    model, layers = _shared_layer_model()
+    circuits = _shared_layer_circuits(layers)[:4]
+    orders = [
+        [('11',), ('10',), ('01',), ('00',)],     # reversed
+        [('01',), ('10',)],                       # strict subset
+        [('00',), ('01',), ('10',), ('11',)],     # povm.keys() order
+        [('10',), ('00',), ('11',)],              # subset, shuffled
+    ]
+    ds = DataSet(outcome_labels=[('00',), ('01',), ('10',), ('11',)])
+    for c, outcomes in zip(circuits, orders):
+        ds.add_count_dict(c, OrderedDict((o, 10 + i) for i, o in enumerate(outcomes)))
+    ds.done_adding_data()
+
+    ref = model.copy()
+    ref.sim = MatrixForwardSimulator()
+    ref_J = ref.sim.bulk_dprobs(circuits)
+    ref_P = ref.sim.bulk_probs(circuits)
+
+    model.sim = TorchForwardSimulator(dtype=torch.float64)
+    layout = model.sim.create_layout(circuits, dataset=ds, array_types=('ep',))
+    plan = model.sim._circuit_store(layout).eval_plan
+    assert not any(g.contiguous_out for g in plan.groups), \
+        "this layout is meant to exercise the scattered-write fallback"
+
+    J = np.full((layout.num_elements, model.num_params), np.nan)
+    P = np.full(layout.num_elements, np.nan)
+    model.sim.bulk_fill_dprobs(J, layout, P)
+    assert layout.num_elements == 13 and not np.isnan(J).any() and not np.isnan(P).any()
+
+    all_idx = np.arange(layout.num_elements)
+    for c in circuits:
+        inds, outcomes = layout.indices_and_outcomes(c)
+        for idx, outcome in zip(all_idx[inds], outcomes):
+            assert abs(P[idx] - ref_P[c][outcome]) < 1e-12
+            assert np.allclose(J[idx], ref_J[c][outcome], atol=1e-9)
+
+
+@pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
+def test_torch_unshared_member_with_scattered_parameters():
+    """A member can own parameters that no other member uses and that are still not a contiguous
+    run of the model's parameter vector: here, a ComposedOp left as the only user of a factor
+    that was allocated before the model's other operations. Its block is assigned through an
+    index rather than accumulated, with the plan's rows contiguous or scattered."""
+    import torch
+    model = smq1Q_XYI.target_model('full TP').depolarize(op_noise=0.05, spam_noise=0.02)
+    rng = np.random.default_rng(7)
+
+    def noisy():
+        mx = np.eye(4)
+        mx[1:, :] += 0.05 * rng.standard_normal((3, 4))
+        return FullTPOp(mx, basis='pp')
+
+    first = noisy()
+    model.operations[L('Gfirst', 0)] = first
+    model.operations[L('Gextra', 0)] = noisy()
+    model.operations[L('Gcomposite', 0)] = ComposedOp([first, noisy()])
+    model._clean_paramvec()
+    del model.operations[L('Gfirst', 0)]
+    model._clean_paramvec()
+
+    c1 = Circuit([L('Gcomposite', 0), L('Gxpi2', 0)], line_labels=(0,))
+    c2 = Circuit([L('Gextra', 0), L('Gcomposite', 0), L('Gcomposite', 0)], line_labels=(0,))
+    c3 = Circuit([L('Gypi2', 0), L('Gextra', 0)], line_labels=(0,))
+    circuits = [c1, c2, c3]
+
+    model.sim = TorchForwardSimulator(dtype=torch.float64)
+    store = model.sim._circuit_store(model.sim.create_layout(circuits, array_types=('ep',)))
+    store.get_free_params(model, torch.float64, store.device)
+    columns = {lbl: col for (lbl, _, _), col in zip(store.param_metadata, store.param_columns)}
+    composite = columns[L('Gcomposite', 0)]
+    assert composite.num == 24 and not composite.shared and not isinstance(composite.index, slice)
+
+    ref_P, ref_J = _dprobs_in_canonical_order(model, circuits, MatrixForwardSimulator())
+    P, J = _dprobs_in_canonical_order(model, circuits, TorchForwardSimulator(dtype=torch.float64))
+    assert np.allclose(P, ref_P, atol=1e-12)
+    assert np.allclose(J, ref_J, atol=1e-9)
+
+    # ... and with a dataset-built layout that scatters the plan's rows as well.
+    ds = DataSet(outcome_labels=[('0',), ('1',)])
+    ds.add_count_dict(c1, OrderedDict([(('1',), 95), (('0',), 5)]))
+    ds.add_count_dict(c2, {('1',): 50})
+    ds.add_count_dict(c3, OrderedDict([(('0',), 50), (('1',), 50)]))
+    ds.done_adding_data()
+    ref = model.copy()
+    ref.sim = MatrixForwardSimulator()
+    ref_J = ref.sim.bulk_dprobs(circuits)
+    layout = model.sim.create_layout(circuits, dataset=ds, array_types=('ep',))
+    assert not any(g.contiguous_out for g in model.sim._circuit_store(layout).eval_plan.groups)
+    J = np.full((layout.num_elements, model.num_params), np.nan)
+    model.sim.bulk_fill_dprobs(J, layout, None)
+    assert not np.isnan(J).any()
+    all_idx = np.arange(layout.num_elements)
+    for c in circuits:
+        inds, outcomes = layout.indices_and_outcomes(c)
+        for idx, outcome in zip(all_idx[inds], outcomes):
+            assert np.allclose(J[idx], ref_J[c][outcome], atol=1e-9)
+
+
+@pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
+def test_torch_shared_spam_parameters():
+    """State preps that share an error map share its parameters, as do a POVM and a gate that is
+    the POVM's error map. With two preps in one plan group, each prep's block covers only its own
+    circuits' rows, so the two have to be added into their common columns."""
+    import torch
+    from pygsti.modelmembers.states import ComposedState, ComputationalBasisState
+    from pygsti.tools.edesigntools import perturb_errorgen_rates
+
+    model = perturb_errorgen_rates(smq1Q_XYI.target_model('CPTPLND'), scale=0.02, seed=3)
+    num_params = model.num_params
+    one = ComputationalBasisState([1], 'pp', model.evotype, model.state_space)
+    model.preps['rho1'] = ComposedState(one, model.preps['rho0'].error_map)
+    model.operations[L('Gspam', 0)] = model.povms['Mdefault'].error_map
+    model._clean_paramvec()
+    assert model.num_params == num_params, "the new members were meant to add no parameters"
+
+    circuits = [
+        Circuit([L('rho0'), L('Gxpi2', 0), L('Gspam', 0)], line_labels=(0,)),
+        Circuit([L('rho1'), L('Gspam', 0), L('Gypi2', 0), L('Gspam', 0)], line_labels=(0,)),
+        Circuit([L('rho1')], line_labels=(0,)),
+        Circuit([L('rho0'), L('Gypi2', 0)], line_labels=(0,)),
+    ]
+    ref_P, ref_J = _dprobs_in_canonical_order(model, circuits, MatrixForwardSimulator())
+    P, J = _dprobs_in_canonical_order(model, circuits, TorchForwardSimulator(dtype=torch.float64))
+    assert np.allclose(P, ref_P, atol=1e-12)
+    assert np.allclose(J, ref_J, atol=1e-9)
+
+
+@pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
+def test_torch_gst_fit_with_shared_parameters():
+    """A GST fit drives the simulator through the objective function and the optimizer rather
+    than through bulk_fill_dprobs directly. Here the model has an operation that is two of its
+    gates composed, sharing their parameters, and a third of the circuits use it. The fit should
+    reproduce noise-free data, and stop where a fit with MapForwardSimulator stops."""
+    xy = L('Gxy', 0)
+
+    def with_composite(model):
+        ops = model.operations
+        ops[xy] = ComposedOp([ops[L('Gxpi2', 0)], ops[L('Gypi2', 0)]])
+        model._clean_paramvec()
+        return model
+
+    def fold(circuit):
+        """`circuit` with each Gxpi2-then-Gypi2 pair of layers replaced by the composite."""
+        layers, out = list(circuit), []
+        while layers:
+            if layers[:2] == [L('Gxpi2', 0), L('Gypi2', 0)]:
+                out.append(xy)
+                layers = layers[2:]
+            else:
+                out.append(layers.pop(0))
+        return Circuit(out, line_labels=circuit.line_labels)
+
+    target = with_composite(smq1Q_XYI.target_model('full TP'))
+    datagen = with_composite(smq1Q_XYI.target_model('full TP').depolarize(op_noise=0.05, spam_noise=0.025))
+    assert datagen.num_params == 43, "the composite was meant to add no parameters"
+
+    standard = smq1Q_XYI.create_gst_experiment_design(max_max_length=8).all_circuits_needing_data
+    circuits = list(dict.fromkeys(list(standard) + [fold(c) for c in standard]))
+    assert sum(xy in c for c in circuits) > 100
+    ds = simulate_data(datagen, circuits, 20000, sample_error='none')
+    design = gst.GateSetTomographyDesign(smq1Q_XYI.processor_spec(), [circuits])
+
+    assert two_delta_logl(target, ds) > 1e6     # the fit starts far from the data
+
+    final = {}
+    for sim in (TorchForwardSimulator, MapForwardSimulator):
+        proto = gst.GateSetTomography(target.copy(), gaugeopt_suite=None, name="testGST", verbosity=0)
+        results = proto.run(ProtocolData(design, ds), simulator=sim)
+        fit = results.estimates["testGST"].models['final iteration estimate']
+        assert isinstance(fit.sim, sim)
+        final[sim] = two_delta_logl(fit, ds)
+    assert final[TorchForwardSimulator] <= 0.5, final   # should be near 0 for perfect data
+    assert abs(final[TorchForwardSimulator] - final[MapForwardSimulator]) <= 0.05, final
+
+
+# --------------------------------------------------------------------------------------------
+# Models with a parameter interposer
+# --------------------------------------------------------------------------------------------
+
+def _fogi_model_and_circuits():
+    """A noisy 1-qubit model after a FOGI reparameterization, which puts a LinearInterposer
+    between the model's parameters and its operations' parameters (there are fewer of the
+    former), together with some circuits."""
+    from pygsti.baseobjs import Basis
+    from pygsti.baseobjs.errorgenbasis import CompleteElementaryErrorgenBasis
+
+    model = smq1Q_XYI.target_model('GLND')
+    gauge_basis = CompleteElementaryErrorgenBasis(
+        Basis.cast('pp', 4), model.state_space, elementary_errorgen_types='HSCA')
+    model.setup_fogi(gauge_basis, None, None, reparameterize=True,
+                     dependent_fogi_action='drop', include_spam=True)
+    v = model.to_vector()
+    model.from_vector(v + 0.02 * np.random.default_rng(1).standard_normal(v.size))
+    circuits = ForwardSimConsistencyTester.standard_lsgst_circuits(model, max_lengths=(2,))
+    return model, circuits
+
+
+@pytest.mark.skipif(not TorchForwardSimulator.ENABLED, reason="PyTorch is not installed.")
+def test_torch_parameter_interposer_jacobian():
+    """The model's members are parameterized by operation parameters. When an interposer makes
+    those a function of the model's parameters, the Jacobian has to be carried through it, and
+    comes out with one column per *model* parameter."""
+    import torch
+    model, circuits = _fogi_model_and_circuits()
+    interposer = model.param_interposer
+    assert interposer is not None and interposer.num_op_params > model.num_params
+
+    ref_P, ref_J = _dprobs_in_canonical_order(model, circuits, MatrixForwardSimulator())
+    P, J = _dprobs_in_canonical_order(model, circuits, TorchForwardSimulator(dtype=torch.float64))
+    assert J.shape == (len(P), model.num_params)
+    assert np.allclose(P, ref_P, atol=1e-12)
+    assert np.allclose(J, ref_J, atol=1e-9)
