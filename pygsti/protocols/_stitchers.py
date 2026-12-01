@@ -958,6 +958,9 @@ def _stitch_circuits(
         )
 
     vertices = list(vertices)
+    # Every stitched circuit covers all of `vertices` and gets them as its line labels, in
+    # this order, whichever patch it belongs to.
+    line_order = tuple(vertices)
 
     patch_infos = build_patch_infos(vertices, color_patches)
 
@@ -1027,7 +1030,7 @@ def _stitch_circuits(
                 template_circuit = batch_tensor(
                     circs_to_tensor,
                     layer_mappers,
-                    None,
+                    line_order,
                     representative_lines
                 )
 
@@ -1038,7 +1041,8 @@ def _stitch_circuits(
                 for info in infos[1:]:
                     mapper = mappers[info["patch"]]
 
-                    mapped_circuit = template_circuit.map_state_space_labels(mapper)
+                    # Relabelling keeps line positions, so restore the common line order.
+                    mapped_circuit = template_circuit.map_state_space_labels(mapper).reorder_lines(line_order)
                     patch_buffers[info["patch"]].append(mapped_circuit)
 
         # Preserve patch-major output ordering.
