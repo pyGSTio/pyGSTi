@@ -34,7 +34,13 @@ from ...baseobjs import label as _lbl
 # has anything Cython can type -- both are generic operations on Python objects, so a
 # compiled copy runs no faster than the imported one and only invites the two
 # definitions to drift apart.
-from .slowcircuitparser import _layer_is_canonical, _to_int_or_strip
+from .slowcircuitparser import _layer_is_canonical, _to_int_or_strip, _strip_multops
+from .constants import POVM_TARGET_DEFER as _PY_POVM_TARGET_DEFER
+
+# Cython-level constant kept in sync with Python POVM_TARGET_DEFER
+cdef unicode POVM_TARGET_DEFER = u'*'
+cdef Py_UCS4 POVM_TARGET_DEFER_CHAR = u'*'
+assert POVM_TARGET_DEFER == _PY_POVM_TARGET_DEFER
 
 
 #Use 64-bit integers
@@ -45,16 +51,16 @@ ctypedef unsigned long long UINT
 @cython.boundscheck(False) # turn off bounds-checking for entire function
 @cython.wraparound(False)  # turn off negative index wrapping for entire function
 def parse_circuit(unicode code, bool create_subcircuits, bool integerize_sslbls):
-    if '@' in code:  # format:  <string>@<line_labels>
+    if '@' in code:  # format:  <string>@<line_labels>[@<occurrence_id>]
         code, *extras = code.split(u'@')
         labels = extras[0].strip(u"( )")  # remove opening and closing parenthesis
         if len(labels) > 0:
-            labels = tuple(map(_to_int_or_strip, labels.split(u',')))
+            labels = tuple(x.strip() for x in labels.split(u','))
         else:
             labels = ()  # no labels
 
         if len(extras) > 1:
-            occurrence_id = _to_int_or_strip(extras[1])
+            occurrence_id = extras[1].strip()
         else:
             occurrence_id = None
     else:
@@ -70,7 +76,8 @@ def parse_circuit(unicode code, bool create_subcircuits, bool integerize_sslbls)
     else: interlayer_marker = u''  # matches nothing
 
     result = []; interlayer_marker_inds = []
-    code = code.replace(u'*',u'')  # multiplication is implicit (no need for '*' ops)
+    if u'\u22c5' in code or u'*' in code:
+        code = _strip_multops(code)
     i = 0; end = len(code); segment = 0
     while i < end:
         if code[i] == interlayer_marker:
@@ -259,6 +266,11 @@ cdef get_next_simple_lbl(unicode s, INT start, INT end, bool integerize_sslbls, 
     while i < end and s[i] == u':':
         i += 1
         last = i
+        if i < end and s[i] == POVM_TARGET_DEFER_CHAR:
+            i += 1
+            sslbls.append(POVM_TARGET_DEFER)
+            last = i
+            continue
         is_int = True
         while i < end:
             c = s[i]

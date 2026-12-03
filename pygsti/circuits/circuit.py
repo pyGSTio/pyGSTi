@@ -33,6 +33,7 @@ from pygsti.tools.exceptions import QiskitInteropWarning as _QiskitInteropWarnin
 from pygsti.tools.exceptions import CirqInteropWarning as _CirqInteropWarning
 from pygsti.tools._qiskit_interop import check_qiskit_version as _check_qiskit_version
 from pygsti.tools.legacytools import deprecate as _deprecate_fn
+from pygsti.circuits.circuitparser.constants import POVM_TARGET_DEFER
 
 
 #Externally, we'd like to do thinks like:
@@ -173,14 +174,70 @@ def _accumulate_explicit_sslbls(obj) -> set:
     return ret
 
 
+def _line_label_sort_key(lbl: str):
+    """Deterministic sort key for string line labels: non-negative digit strings numerically before others."""
+    return (0, int(lbl)) if lbl.isdigit() else (1, lbl)
+
+
+def _coerce_line_labels(line_labels) -> tuple[str, ...]:
+    """Coerce an iterable of line labels to a tuple of strings at the Circuit boundary."""
+    return tuple(str(l) for l in line_labels)
+
+
+def _coerce_occurrence(occurrence) -> Optional[str]:
+    """Coerce an occurrence id to a string (or None), warning in 0.11 on out-of-grammar values."""
+    if occurrence is None:
+        return None
+    if isinstance(occurrence, bool) or not isinstance(occurrence, (str, int, _np.integer)):
+        _warnings.warn(
+            f"Occurrence id {occurrence!r} of type {type(occurrence).__name__} is undefined behavior "
+            "in pyGSTi 0.11 and will raise an error in 0.12; use an int or clean string.",
+            UserWarning, stacklevel=3
+        )
+    s = str(occurrence)
+    if '@' in s or s != s.strip() or len(s) == 0:
+        _warnings.warn(
+            f"Occurrence id {occurrence!r} contains '@' or leading/trailing whitespace (or is empty), "
+            "which is undefined behavior in pyGSTi 0.11 and will raise an error in 0.12.",
+            UserWarning, stacklevel=3
+        )
+    return s
+
+
+def _warn_empty_line_labels():
+    _warnings.warn(
+        "line_labels=() is undefined behavior in pyGSTi 0.11 and will raise an error in 0.12; "
+        f"use line_labels=({POVM_TARGET_DEFER!r},) (POVM_TARGET_DEFER) to defer to the model.",
+        UserWarning, stacklevel=3
+    )
+
+
+def _is_povm_label(lbl) -> bool:
+    """True if `lbl` is a simple POVM Label (name starts with 'M', excluding CircuitLabel)."""
+    if isinstance(lbl, _CircuitLabel):
+        return False
+    if isinstance(lbl, _Label):
+        return bool(lbl.IS_SIMPLE and isinstance(lbl.name, str) and lbl.name.startswith('M'))
+    if isinstance(lbl, list):
+        return any(_is_povm_label(x) for x in lbl)
+    return False
+
+
+def _extract_explicit_targets(obj) -> frozenset[str]:
+    """Return unordered frozenset[str] of explicit qudit targets in `obj`, excluding POVM_TARGET_DEFER."""
+    raw = _accumulate_explicit_sslbls(obj)
+    return frozenset(str(q) for q in raw if str(q) != POVM_TARGET_DEFER)
+
+
 def _op_seq_str_suffix(line_labels, occurrence_id):
     """ The suffix (after the first "@") of a circuit's string rep"""
+    if line_labels is None:
+        line_labels = (POVM_TARGET_DEFER,)
     if occurrence_id is None:
-        return "" if line_labels is None or line_labels == ('*',) else \
+        return "" if line_labels == (POVM_TARGET_DEFER,) else \
             "@(" + ','.join(map(str, line_labels)) + ")"
     else:
-        return "@()@" + str(occurrence_id) if (line_labels is None or line_labels == ('*',)) \
-            else "@(" + ','.join(map(str, line_labels)) + ")@" + str(occurrence_id)
+        return "@(" + ','.join(map(str, line_labels)) + ")@" + str(occurrence_id)
 
 
 def _op_seq_to_str(seq, line_labels, occurrence_id, compilable_layer_indices):
@@ -231,11 +288,17 @@ def _sort_layer_labels(label_list: list[ConcreteLabel]) -> tuple[_Label]:
 
 def validate_line_labels(linelabels):
     from pygsti.circuits.circuitparser import parse_label
+    if len(linelabels) == 1 and str(linelabels[0]) == POVM_TARGET_DEFER:
+        return
     for line_lbl in linelabels:
-        if line_lbl == '*': continue
-        test_str = f'Gi:{str(line_lbl)}'
-        parsed = str(parse_label(test_str))  # can trigger a ValueError.
-        if parsed != test_str:
+        s = str(line_lbl)
+        if s == POVM_TARGET_DEFER:
+            raise ValueError(f"POVM_TARGET_DEFER ({POVM_TARGET_DEFER!r}) cannot be combined with other line labels.")
+        if any(ch in s for ch in (',', ')', '@', ' ', '\t', '\n')) or len(s) == 0:
+            raise ValueError(f"Line label {line_lbl!r} contains forbidden delimiter/whitespace characters.")
+        test_str = f'Gi:{s}'
+        parsed = parse_label(test_str)  # can trigger a ValueError.
+        if str(parsed) != test_str or parsed.sslbls is None or len(parsed.sslbls) != 1:
             msg = f"Line label '{line_lbl}' could not round-trip through the parse_label function."
             raise ValueError(msg)
     return
@@ -439,14 +502,14 @@ class Circuit(object):
             if chk_labels is not None:
                 if line_labels == 'auto':
                     line_labels = chk_labels
-                elif tuple(line_labels) != chk_labels:
+                elif _coerce_line_labels(line_labels) != chk_labels:
                     raise ValueError(("Error initializing Circuit: "
                                       " `line_labels` and line labels in `layer_labels` do not match: %s != %s")
                                      % (line_labels, chk_labels))
             if chk_occurrence is not None:
                 if occurrence is None:  # Also acts as "auto"
                     occurrence = chk_occurrence
-                elif occurrence != chk_occurrence:
+                elif _coerce_occurrence(occurrence) != chk_occurrence:
                     raise ValueError(("Error initializing Circuit: "
                                       " `occurrence` and occurrence ID in `layer_labels` do not match: %s != %s")
                                      % (occurrence, chk_occurrence))
@@ -504,7 +567,7 @@ class Circuit(object):
             if chk_labels is not None:
                 if line_labels == 'auto':
                     line_labels = chk_labels
-                elif tuple(line_labels) != chk_labels:
+                elif _coerce_line_labels(line_labels) != chk_labels:
                     raise ValueError(("Error initializing Circuit: "
                                       " `line_labels` and `stringrep` do not match: %s != %s (from %s)\n"
                                       "(set `line_labels` to None to infer it from `stringrep`)")
@@ -513,7 +576,7 @@ class Circuit(object):
             if chk_occurrence is not None:
                 if occurrence is None:  # Also acts as "auto"
                     occurrence = chk_occurrence
-                elif occurrence != chk_occurrence:
+                elif _coerce_occurrence(occurrence) != chk_occurrence:
                     raise ValueError(("Error initializing Circuit: "
                                       " `occurrence` and occurrence ID in `layer_labels` do not match: %s != %s")
                                      % (occurrence, chk_occurrence))
@@ -529,44 +592,75 @@ class Circuit(object):
         if layer_labels is None:
             raise ValueError("Must specify `stringrep` when `layer_labels` is None")
 
-        # Set self._line_labels
-        if line_labels == 'auto':
-            if layer_labels_objs is None:
-                layer_labels_objs = tuple(map(_Label, layer_labels))
-            explicit_lbls = _accumulate_explicit_sslbls(layer_labels_objs)
-            if len(explicit_lbls) == 0:
+        occurrence = _coerce_occurrence(occurrence)
+
+        # Ensure layer_labels_objs is materialized when needed for POVM / target checks
+        if layer_labels_objs is None:
+            layer_labels_objs = tuple(map(_Label, layer_labels))
+
+        # Check for a written trailing POVM with explicit targets (overrides inferred line_labels
+        # and rejects disagreement with stated line_labels).
+        written_povm_targets = None
+        if len(layer_labels_objs) > 0:
+            last_layer = layer_labels_objs[-1]
+            if _is_povm_label(last_layer) and last_layer.sslbls is not None and len(last_layer.sslbls) > 0:
+                written_povm_targets = _coerce_line_labels(last_layer.sslbls)
+                if POVM_TARGET_DEFER in written_povm_targets and len(written_povm_targets) > 1:
+                    raise ValueError(
+                        f"POVM_TARGET_DEFER ({POVM_TARGET_DEFER!r}) must be the sole target of a POVM label, "
+                        f"got {written_povm_targets}."
+                    )
+
+        # Set self._line_labels (always tuple[str, ...] at the Circuit boundary)
+        explicit_targets = _extract_explicit_targets(layer_labels_objs)
+        if written_povm_targets is not None:
+            if line_labels == 'auto':
+                my_line_labels = written_povm_targets
+            else:
+                stated_line_labels = _coerce_line_labels(line_labels)
+                if stated_line_labels != written_povm_targets:
+                    raise ValueError(
+                        f"Written POVM targets {written_povm_targets} disagree with stated "
+                        f"line_labels {stated_line_labels}."
+                    )
+                my_line_labels = stated_line_labels
+        elif line_labels == 'auto':
+            if len(explicit_targets) == 0:
                 if num_lines is not None:
                     assert(num_lines >= 0), "`num_lines` must be >= 0!"
                     if len(layer_labels) > 0:
                         assert(num_lines > 0), "`num_lines` must be > 0!"
-                    my_line_labels = tuple(range(num_lines))
-                elif len(layer_labels) > 0 or not editable:
-                    my_line_labels = ('*',)  # special single line-label when no line labels are given
+                    my_line_labels = tuple(str(i) for i in range(num_lines))
                 else:
-                    my_line_labels = ()  # empty *editable* circuits begin with zero line labels (this is ok)
+                    my_line_labels = (POVM_TARGET_DEFER,)
             else:
-                my_line_labels = tuple(sorted(explicit_lbls))
+                my_line_labels = tuple(sorted(explicit_targets, key=_line_label_sort_key))
         else:
-            explicit_lbls = None
-            my_line_labels = tuple(line_labels)
+            my_line_labels = _coerce_line_labels(line_labels)
 
         if (num_lines is not None) and (num_lines != len(my_line_labels)):
-            if num_lines > len(my_line_labels) and \
-               set(my_line_labels).issubset(set(range(num_lines))):
+            if my_line_labels != (POVM_TARGET_DEFER,) and num_lines > len(my_line_labels) and \
+               all(lbl.isdigit() and int(lbl) < num_lines for lbl in my_line_labels):
                 # special case where we just add missing integer-labeled line(s)
-                my_line_labels = tuple(range(num_lines))
+                my_line_labels = tuple(str(i) for i in range(num_lines))
             else:
                 raise ValueError("`num_lines` was expected to be %d but equals %d!" %
                                  (len(my_line_labels), num_lines))
 
+        if my_line_labels == ():
+            _warn_empty_line_labels()
+
+        if POVM_TARGET_DEFER in my_line_labels and my_line_labels != (POVM_TARGET_DEFER,):
+            raise ValueError(
+                f"POVM_TARGET_DEFER ({POVM_TARGET_DEFER!r}) cannot be combined with other line labels: {my_line_labels}."
+            )
+
         if check:
-            if explicit_lbls is None:
-                if layer_labels_objs is None:
-                    layer_labels_objs = tuple(map(_Label, layer_labels))
-                explicit_lbls = _accumulate_explicit_sslbls(layer_labels_objs)
-            if not set(explicit_lbls).issubset(my_line_labels):
-                raise ValueError("line labels must contain at least %s" % str(explicit_lbls))
-            validate_line_labels(my_line_labels)
+            if my_line_labels != (POVM_TARGET_DEFER,) and written_povm_targets is None:
+                if not explicit_targets.issubset(my_line_labels):
+                    raise ValueError("line labels must contain at least %s" % str(set(explicit_targets)))
+            if my_line_labels != ():
+                validate_line_labels(my_line_labels)
 
         #Set compute self._labels, which is either a nested list of simple labels (non-static case)
         #  or a tuple of Label objects (static case)
@@ -604,8 +698,8 @@ class Circuit(object):
     def _bare_init(self, labels, line_labels, editable, name='', stringrep=None, occurrence=None,
                    compilable_layer_indices_tup=()):
         self._labels : LabelsLike = labels
-        self._line_labels = tuple(line_labels)
-        self._occurrence_id = occurrence
+        self._line_labels = _coerce_line_labels(line_labels)
+        self._occurrence_id = str(occurrence) if occurrence is not None else None
         self._compilable_layer_indices_tup = compilable_layer_indices_tup # always a tuple, but can be empty.
         self._static = not editable
         if self._static:
@@ -628,8 +722,8 @@ class Circuit(object):
     def _copy_init(self, labels, line_labels, editable, name='', stringrep=None, occurrence=None,
                 compilable_layer_indices_tup=(), hashable_tup=None, precomp_hash=None, saved_aux: Optional[dict[str, dict]]=None):
         self._labels = labels
-        self._line_labels = line_labels
-        self._occurrence_id = occurrence
+        self._line_labels = _coerce_line_labels(line_labels)
+        self._occurrence_id = str(occurrence) if occurrence is not None else None
         self._compilable_layer_indices_tup = compilable_layer_indices_tup # always a tuple, but can be empty.
         self._static = not editable
         if self._static:
@@ -656,13 +750,15 @@ class Circuit(object):
     def __setstate__(self, state_dict):
         for k, v in state_dict.items():
             self.__dict__[k] = v
+        # Normalize legacy pickles that stored integer line_labels / occurrence_id
+        if '_line_labels' in self.__dict__ and self.__dict__['_line_labels'] is not None:
+            self._line_labels = _coerce_line_labels(self._line_labels)
+        if '_occurrence_id' in self.__dict__ and self.__dict__['_occurrence_id'] is not None:
+            self._occurrence_id = str(self._occurrence_id)
         if self.__dict__['_static']:
-            #reinitialize the hash
-            if self.__dict__.get('_hashable_tup', None) is not None:
-                self._hash = hash(self._hashable_tup)
-            else: #legacy support
-                self._hashable_tup = self.tup
-                self._hash = hash(self._hashable_tup)
+            # Recompute _hashable_tup and _hash so unpickled circuits match freshly constructed ones
+            self._hashable_tup = self.tup
+            self._hash = hash(self._hashable_tup)
 
     def to_label(self, nreps:int=1) -> _CircuitLabel:
         """
@@ -683,13 +779,30 @@ class Circuit(object):
         CircuitLabel
         """
         #Note: self._occurrence_id is NOT a held by a CircuitLabel (this seems reasonable)
-        eff_line_labels = None if self._line_labels == ('*',) else self._line_labels  # special case
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            eff_line_labels = None
+        else:
+            eff_line_labels = tuple(int(l) if l.isdigit() else l for l in self._line_labels)
         return _CircuitLabel(self._name, self._labels, eff_line_labels, nreps)
+
+    @property
+    def targets(self) -> frozenset[str]:
+        """
+        Unordered set of explicit qudit targets appearing in this circuit's layers, as strings.
+        """
+        return _extract_explicit_targets(self._labels)
+
+    @property
+    def num_targets(self) -> int:
+        """
+        Number of distinct explicit qudit targets appearing in this circuit's layers.
+        """
+        return len(self.targets)
 
     @property
     def line_labels(self):
         """
-        The line labels (often qubit labels) of this circuit.
+        The line labels (often qubit labels) of this circuit, as strings.
         """
         return self._line_labels
 
@@ -701,13 +814,19 @@ class Circuit(object):
         assert(not self._static), \
             ("Cannot edit a read-only circuit!  "
              "Set editable=True when calling pygsti.baseobjs.Circuit to create editable circuit.")
-        if value == self._line_labels: return
-        removed_line_labels = set(self._line_labels) - set(value)
-        if removed_line_labels:
-            idling_line_labels = set(self.idling_lines())
-            removed_not_idling = removed_line_labels - idling_line_labels
-            self.delete_lines(tuple(removed_not_idling))
-        self._line_labels = tuple(value)
+        coerced = _coerce_line_labels(value)
+        if coerced == self._line_labels: return
+        if coerced == ():
+            _warn_empty_line_labels()
+        else:
+            validate_line_labels(coerced)
+        if self._line_labels != (POVM_TARGET_DEFER,) and coerced != (POVM_TARGET_DEFER,):
+            removed_line_labels = set(self._line_labels) - set(coerced)
+            if removed_line_labels:
+                idling_line_labels = set(self.idling_lines())
+                removed_not_idling = removed_line_labels - idling_line_labels
+                self.delete_lines(tuple(removed_not_idling))
+        self._line_labels = coerced
         self._str = None  # regenerate string rep (it may have updated)
 
     @property
@@ -735,7 +854,7 @@ class Circuit(object):
         assert(not self._static), \
             ("Cannot edit a read-only circuit!  "
              "Set editable=True when calling pygsti.baseobjs.Circuit to create editable circuit.")
-        self._occurrence_id = value
+        self._occurrence_id = _coerce_occurrence(value)
         self._str = None  # regenerate string rep (it may have updated)
 
     @property
@@ -765,19 +884,14 @@ class Circuit(object):
         layertup = self._labels if self._static else self.layertup
 
         if self._occurrence_id is None:
-            if self._line_labels in (('*',), ()):  # No line labels
+            if self._line_labels == (POVM_TARGET_DEFER,):
                 return layertup + comp_lbl_flag + self._compilable_layer_indices_tup
             else:
                 return layertup + ('@',) + self._line_labels + comp_lbl_flag\
                         + self._compilable_layer_indices_tup
         else:
-            if self._line_labels in (('*',), ()):
-                return layertup + ('@',) + ('@', self._occurrence_id) \
-                        + comp_lbl_flag + self._compilable_layer_indices_tup
-            else:
-                return layertup + ('@',) + self._line_labels + ('@', self._occurrence_id) \
-                        + comp_lbl_flag + self._compilable_layer_indices_tup
-            # Note: we *always* need line labels (even if they're empty) when using occurrence id
+            return layertup + ('@',) + self._line_labels + ('@', self._occurrence_id) \
+                    + comp_lbl_flag + self._compilable_layer_indices_tup
 
     def _tup_copy(self, labels) -> tuple:
         """
@@ -791,18 +905,13 @@ class Circuit(object):
         """
         comp_lbl_flag = ('__CMPLBL__',) if self._compilable_layer_indices_tup else ()
         if self._occurrence_id is None:
-            if self._line_labels in (('*',), ()):  # No line labels
+            if self._line_labels == (POVM_TARGET_DEFER,):
                 return labels + comp_lbl_flag + self._compilable_layer_indices_tup
             else:
                 return labels + ('@',) + self._line_labels + comp_lbl_flag + self._compilable_layer_indices_tup
         else:
-            if self._line_labels in (('*',), ()):
-                return labels + ('@',) + ('@', self._occurrence_id) \
-                        + comp_lbl_flag + self._compilable_layer_indices_tup
-            else:
-                return labels + ('@',) + self._line_labels + ('@', self._occurrence_id) \
-                        + comp_lbl_flag + self._compilable_layer_indices_tup
-            # Note: we *always* need line labels (even if they're empty) when using occurrence id
+            return labels + ('@',) + self._line_labels + ('@', self._occurrence_id) \
+                    + comp_lbl_flag + self._compilable_layer_indices_tup
 
     @property
     def compilable_layer_indices(self):
@@ -926,6 +1035,8 @@ class Circuit(object):
     def __radd__(self, x: Union[Circuit, Sequence[_Label]]):
         if not isinstance(x, Circuit):
             assert(all([isinstance(l, _Label) for l in x])), "Only Circuits and Label-tuples can be added to Circuits!"
+            if len(x) > 0 and _is_povm_label(x[-1]):
+                raise ValueError(f"Cannot concatenate onto a sequence ending with a POVM layer ({x[-1]}).")
             # our layers all shift right by len(x), so our compilable indices shift with them
             lenx = len(x)
             shifted = tuple(i + lenx for i in self._compilable_layer_indices_tup)
@@ -950,13 +1061,23 @@ class Circuit(object):
         -------
         Circuit
         """
+        if len(self._labels) > 0 and _is_povm_label(self.layertup[-1]):
+            raise ValueError(
+                f"Cannot concatenate onto a circuit that ends with a POVM layer ({self.layertup[-1]})."
+            )
 
         if not isinstance(x, Circuit):
             assert(all([isinstance(l, _Label) for l in x])), "Only Circuits and Label-tuples can be added to Circuits!"
-            new_line_labels = set(sum([l.sslbls for l in x if l.sslbls is not None],
-                                      self._line_labels)) #trick for concatenating multiple tuples
-            #new_line_labels.update(self._line_labels)
-            new_line_labels = sorted(new_line_labels)
+            if len(x) > 0 and _is_povm_label(x[-1]) and x[-1].sslbls is not None and len(x[-1].sslbls) > 0:
+                new_line_labels = _coerce_line_labels(x[-1].sslbls)
+            elif self._line_labels == (POVM_TARGET_DEFER,):
+                new_line_labels = (POVM_TARGET_DEFER,)
+            else:
+                new_line_labels_set = set(self._line_labels)
+                for l in x:
+                    if l.sslbls is not None:
+                        new_line_labels_set.update(str(q) for q in l.sslbls if str(q) != POVM_TARGET_DEFER)
+                new_line_labels = tuple(sorted(new_line_labels_set, key=_line_label_sort_key))
             # x's layers are appended after ours, so our indices keep their positions
             return Circuit._fastinit(self.layertup + x, new_line_labels, editable=False,
                                      compilable_layer_indices_tup=self._compilable_layer_indices_tup)
@@ -980,8 +1101,14 @@ class Circuit(object):
 
         #check that the line labels are compatible between circuits.
         #i.e. raise error if adding circuit with * line label to one with
-        #standard line labels.
-        if ('*',) in combined_labels and len(combined_labels) > 1:
+        #standard line labels (unless x ends with a written targeting POVM which overrides).
+        x_has_written_targeting_povm = (
+            len(layertup_x) > 0
+            and _is_povm_label(layertup_x[-1])
+            and layertup_x[-1].sslbls is not None
+            and len(layertup_x[-1].sslbls) > 0
+        )
+        if not x_has_written_targeting_povm and (POVM_TARGET_DEFER,) in combined_labels and len(combined_labels) > 1:
             # raise the error
             msg = f"Adding circuits with incompatible line labels: {combined_labels}."  \
                     +" The problem is that one of these labels uses the placeholder value of '*', while the other label does not."\
@@ -1000,11 +1127,6 @@ class Circuit(object):
         if self._str is None or x._str is None:
             s = None
         elif new_compilable_indices:
-            # Don't splice the operands' cached strings: each chose '~' (mark the
-            # compilable layers) or '|' (mark the uncompilable ones) for its own layer
-            # count, so the concatenation can carry both markers, which is unparseable.
-            # Leaving the string rep unset regenerates it from the combined indices on
-            # first access, which is canonical by construction.
             s = None
         else:
             mystr, _ = self._labels_lines_str()
@@ -1014,22 +1136,20 @@ class Circuit(object):
                 s = (mystr + xstr) if xstr != "{}" else mystr
             else: s = xstr
 
-        #try to return the line labels as the contents of combined labels in
-        #sorted order. If there is a TypeError raised this is probably because
-        #we're mixing integer and string labels, in which case we'll just return
-        #the new labels in whatever arbitrary order is obtained by casting a set to
-        #a tuple.
-        #unpack all of the different sets of labels and make sure there are no duplicates
-        combined_labels_unpacked = {el for tup in combined_labels for el in tup}
-        try:
-            new_line_labels = tuple(sorted(combined_labels_unpacked))
-        except TypeError:
-            new_line_labels = tuple(combined_labels_unpacked)
+        if x_has_written_targeting_povm:
+            new_line_labels = _coerce_line_labels(layertup_x[-1].sslbls)
+        elif combined_labels == {(POVM_TARGET_DEFER,)}:
+            new_line_labels = (POVM_TARGET_DEFER,)
+        elif len(combined_labels) == 1:
+            new_line_labels = next(iter(combined_labels))
+        else:
+            combined_labels_unpacked = {el for tup in combined_labels for el in tup}
+            new_line_labels = tuple(sorted(combined_labels_unpacked, key=_line_label_sort_key))
 
         if s is not None:
             s += _op_seq_str_suffix(new_line_labels, occurrence_id=None)  # don't maintain occurrence_id
 
-        return Circuit._fastinit(self.layertup + x.layertup, new_line_labels, editable=False, name='',
+        return Circuit._fastinit(self.layertup + layertup_x, new_line_labels, editable=False, name='',
                                  stringrep=s, occurrence=None,
                                  compilable_layer_indices_tup=new_compilable_indices)
 
@@ -1054,9 +1174,16 @@ class Circuit(object):
         assert(isinstance(x, tuple) and isinstance(y, tuple)), 'Only tuples of labels are currently supported by `sandwich` method.'
         combined_sandwich_labels = x + y
         assert(all([isinstance(l, _Label) for l in combined_sandwich_labels])), "Only Circuits and Label-tuples can be added to Circuits!"
-        new_line_labels = set(sum([l.sslbls for l in combined_sandwich_labels if l.sslbls is not None],
-                                  self._line_labels)) #trick for concatenating multiple tuples
-        new_line_labels = tuple(sorted(new_line_labels))
+        if len(y) > 0 and _is_povm_label(y[-1]) and y[-1].sslbls is not None and len(y[-1].sslbls) > 0:
+            new_line_labels = _coerce_line_labels(y[-1].sslbls)
+        elif self._line_labels == (POVM_TARGET_DEFER,):
+            new_line_labels = (POVM_TARGET_DEFER,)
+        else:
+            new_line_labels_set = set(self._line_labels)
+            for l in combined_sandwich_labels:
+                if l.sslbls is not None:
+                    new_line_labels_set.update(str(q) for q in l.sslbls if str(q) != POVM_TARGET_DEFER)
+            new_line_labels = tuple(sorted(new_line_labels_set, key=_line_label_sort_key))
         return Circuit._fastinit(x + self.layertup + y, new_line_labels, editable=False)
 
     def repeat(self, ntimes: int, expand: Union[Literal["default"], bool]="default") -> Circuit:
@@ -1243,9 +1370,11 @@ class Circuit(object):
             if lines.start is None and lines.stop is None:
                 lines = self._line_labels
             else:
-                lines = _slct.indices(lines)
+                lines = tuple(str(i) for i in _slct.indices(lines))
         elif not isinstance(lines, (list, tuple)):
-            lines = (lines,)
+            lines = (str(lines),)
+        else:
+            lines = _coerce_line_labels(lines)
         return lines
 
     def _proc_key_arg(self, key):
@@ -1361,7 +1490,7 @@ class Circuit(object):
                     return self._labels[layers]
                 if isinstance(layers, slice) and strict is True:  # if strict=False, then need to recompute line labels
                     #can speed this up a measurably by manually computing the new hashable tuple value and hash
-                    if self._line_labels not in (('*',), ()):
+                    if self._line_labels != (POVM_TARGET_DEFER,):
                         new_hashable_tup = self._labels[layers] + ('@',) + self._line_labels
                     else:
                         new_hashable_tup = self._labels[layers]
@@ -1406,7 +1535,7 @@ class Circuit(object):
                 if sslbls is None:
                     sslbls = set(self._line_labels)
                 else:
-                    sslbls = set(sslbls)
+                    sslbls = {str(q) for q in sslbls}
                 if (strict and sslbls.issubset(lines)) or \
                    (not strict and sslbls.intersection(lines)):
                     ret_layer.append(l)
@@ -1516,14 +1645,18 @@ class Circuit(object):
         # the lines being assigned.  If sslbl != None, then the labels must be
         # contained within the line labels being assigned (unless we're allowed to expand)
         if lbls_sslbls is not None:
-            new_line_labels = set(lbls_sslbls) - set(self._line_labels)
-            if all_lines:  # then allow new lines to be added
-                if len(new_line_labels) > 0:
-                    self._line_labels = self._line_labels + tuple(sorted(new_line_labels))  # sort?
+            lbls_sslbls_str = {str(q) for q in lbls_sslbls if str(q) != POVM_TARGET_DEFER}
+            if self._line_labels == (POVM_TARGET_DEFER,):
+                pass  # keep deferred line labels; do not corrupt into ('*', '0')
             else:
-                assert(len(new_line_labels) == 0), "Cannot add new lines %s" % str(new_line_labels)
-                assert(set(lbls_sslbls).issubset(lines)), \
-                    "Unallowed state space labels: %s" % str(set(lbls_sslbls) - set(lines))
+                new_line_labels = lbls_sslbls_str - set(self._line_labels)
+                if all_lines:  # then allow new lines to be added
+                    if len(new_line_labels) > 0:
+                        self._line_labels = self._line_labels + tuple(sorted(new_line_labels, key=_line_label_sort_key))
+                else:
+                    assert(len(new_line_labels) == 0), "Cannot add new lines %s" % str(new_line_labels)
+                    assert(lbls_sslbls_str.issubset(lines)), \
+                        "Unallowed state space labels: %s" % str(lbls_sslbls_str - set(lines))
 
         assert(set(lines).issubset(self._line_labels)), \
             ("Specified lines (%s) must be a subset of this circuit's lines"
@@ -1783,11 +1916,18 @@ class Circuit(object):
         None
         """
         assert(not self._static),"Cannot edit a read-only circuit!"
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError(
+                f"Cannot insert idling lines into a circuit with deferred line labels '@({POVM_TARGET_DEFER})'; "
+                "set explicit line_labels first."
+            )
+        new_lines = _coerce_line_labels(line_labels)
+        validate_line_labels(new_lines)
         if insert_before is None:
             i = len(self._line_labels)
         else:
-            i = self._line_labels.index(insert_before)
-        self._line_labels = self._line_labels[0:i] + tuple(line_labels) + self._line_labels[i:]
+            i = self._line_labels.index(str(insert_before))
+        self._line_labels = self._line_labels[0:i] + new_lines + self._line_labels[i:]
 
     def _append_idling_lines(self, line_labels):
         """
@@ -1849,7 +1989,9 @@ class Circuit(object):
             if line_labels == "auto": line_labels = lbls.line_labels
             lbls = lbls.tup
         elif line_labels == "auto":
-            line_labels = tuple(sorted(_accumulate_explicit_sslbls(lbls)))
+            line_labels = tuple(sorted(_extract_explicit_targets(lbls), key=_line_label_sort_key))
+        else:
+            line_labels = _coerce_line_labels(line_labels)
 
         existing_labels = set(line_labels).intersection(self._line_labels)
         if len(existing_labels) > 0:
@@ -1941,11 +2083,12 @@ class Circuit(object):
             Note: layers & lines must be lists/tuples of values; they can't be slices or single vals
         """
         assert(not self._static), "Cannot edit a read-only circuit!"
+        lines = _coerce_line_labels(lines)
         for i in layers:
             new_layer = []
             for l in self._layer_components(i):  # loop over labels in this layer
                 sslbls = _sslbls_of_nested_lists_of_simple_labels(l)
-                sslbls = set(self._line_labels) if (sslbls is None) else set(sslbls)
+                sslbls = set(self._line_labels) if (sslbls is None) else {str(q) for q in sslbls}
                 if len(sslbls.intersection(lines)) == 0:
                     new_layer.append(l)
                 elif not clear_straddlers and not sslbls.issubset(lines):
@@ -2039,11 +2182,12 @@ class Circuit(object):
             new_layer = []
             for l in self._layer_components(i):  # loop over labels in this layer
                 sslbls = _sslbls_of_nested_lists_of_simple_labels(l)
-                if sslbls is None or len(set(sslbls).intersection(lines)) == 0:
+                sslbls_str = None if sslbls is None else {str(q) for q in sslbls}
+                if sslbls_str is None or len(sslbls_str.intersection(lines)) == 0:
                     new_layer.append(l)
-                elif not delete_straddlers and not set(sslbls).issubset(lines):
+                elif not delete_straddlers and not sslbls_str.issubset(lines):
                     raise ValueError(("Cannot remove a block that is straddled by "
-                                      "%s when `delete_straddlers` == False!") % _Label(l))
+                                      "%s when `delete_straddlers` == False!") % str(_Label(l)))
             self._labels[i] = new_layer
         self._line_labels = tuple([x for x in self._line_labels if x not in lines])
 
@@ -2411,7 +2555,7 @@ class Circuit(object):
         if self._line_labels is None or self._line_labels == ():
             #Allow insertion of a layer into an empty circuit to update the circuit's line_labels
             layer_lbl = _Label(circuit_layer)
-            self.line_labels = layer_lbl.sslbls if (layer_lbl.sslbls is not None) else ('*',)
+            self.line_labels = _coerce_line_labels(layer_lbl.sslbls) if (layer_lbl.sslbls is not None) else (POVM_TARGET_DEFER,)
 
         self.insert_labels_into_layers_inplace([circuit_layer], j)
 
@@ -2467,6 +2611,9 @@ class Circuit(object):
         None
         """
         assert(not self._static), "Cannot edit a read-only circuit!"
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            self.insert_labels_into_layers_inplace(circuit.layertup, j)
+            return
         lines_to_insert = []
         for line_lbl in circuit._line_labels:
             if line_lbl in self._line_labels:
@@ -2611,30 +2758,31 @@ class Circuit(object):
                              "before tensoring.")
 
         #Construct new line labels (of final circuit)
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError("The line labels of 'self', are underspecified and are currently the placeholder labels.")
+        if circuit._line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError("The line labels of 'circuit', are underspecified and are currently the placeholder labels.")
         overlap = set(self._line_labels).intersection(circuit._line_labels)
         if len(overlap) > 0:
             raise ValueError(
                 "The line labels of `circuit` and this Circuit must be distinct, but overlap = %s!" % str(overlap))
-        if self._line_labels == ('*',):
-            raise ValueError("The line labels of 'self', are underspecified and are currently the placeholder labels.")
-        if circuit._line_labels == ('*',):
-            raise ValueError("The line labels of 'circuit', are underspecified and are currently the placeholder labels.")
 
         all_line_labels = set(self._line_labels + circuit._line_labels)
         if line_order is not None:
-            line_order_set = set(line_order)
-            if len(line_order_set) != len(line_order):
+            line_order_str = _coerce_line_labels(line_order)
+            line_order_set = set(line_order_str)
+            if len(line_order_set) != len(line_order_str):
                 raise ValueError("`line_order` == %s cannot contain duplicates!" % str(line_order))
 
             missing = all_line_labels - line_order_set
             if len(missing) > 0:
                 raise ValueError("`line_order` is missing %s." % str(missing))
 
-            extra = set(line_order) - all_line_labels
+            extra = line_order_set - all_line_labels
             if len(extra) > 0:
                 raise ValueError("`line_order` had nonpresent line labels %s." % str(extra))
 
-            new_line_labels = tuple(line_order)
+            new_line_labels = line_order_str
         else:
             new_line_labels = self._line_labels + circuit._line_labels
 
@@ -3154,17 +3302,29 @@ class Circuit(object):
         """
         assert(not self._static), "Cannot edit a read-only circuit!"
 
-        # If the mapper is a dict, turn it into a function
-        def mapper_func(line_label): return mapper[line_label] \
-            if isinstance(mapper, dict) else mapper(line_label)
+        # If the mapper is a dict, turn it into a function supporting both int and str keys;
+        # callables always receive string labels matching Circuit.line_labels.
+        def mapper_func(line_label):
+            if str(line_label) == POVM_TARGET_DEFER:
+                return POVM_TARGET_DEFER
+            if isinstance(mapper, dict):
+                if line_label in mapper:
+                    return mapper[line_label]
+                s = str(line_label)
+                if s in mapper:
+                    return mapper[s]
+                if s.isdigit() and int(s) in mapper:
+                    return mapper[int(s)]
+                raise KeyError(line_label)
+            return mapper(str(line_label))
 
-        self._line_labels = tuple((mapper_func(l) for l in self._line_labels))
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            self._line_labels = (POVM_TARGET_DEFER,)
+        else:
+            self._line_labels = _coerce_line_labels(mapper_func(l) for l in self._line_labels)
 
         def map_sslbls(obj):  # obj is either a simple label or a list
             if isinstance(obj, _CircuitLabel):
-                # CircuitLabel.IS_SIMPLE is True, but rebuilding it through the
-                # branch below would silently discard its subcircuit; delegate to
-                # the Label-level method, which maps the subcircuit's sslbls too.
                 newobj = obj.map_state_space_labels(mapper_func)
             elif isinstance(obj, _Label):
                 new_sslbls = [mapper_func(l) for l in obj.sslbls] \
@@ -3191,9 +3351,23 @@ class Circuit(object):
         -------
         Circuit
         """
-        def mapper_func(line_label): return mapper[line_label] \
-            if isinstance(mapper, dict) else mapper(line_label)
-        mapped_line_labels = tuple(map(mapper_func, self._line_labels))
+        def mapper_func(line_label):
+            if str(line_label) == POVM_TARGET_DEFER:
+                return POVM_TARGET_DEFER
+            if isinstance(mapper, dict):
+                if line_label in mapper:
+                    return mapper[line_label]
+                s = str(line_label)
+                if s in mapper:
+                    return mapper[s]
+                if s.isdigit() and int(s) in mapper:
+                    return mapper[int(s)]
+                raise KeyError(line_label)
+            return mapper(str(line_label))
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            mapped_line_labels = (POVM_TARGET_DEFER,)
+        else:
+            mapped_line_labels = _coerce_line_labels(map(mapper_func, self._line_labels))
         return Circuit([l.map_state_space_labels(mapper_func) for l in self.layertup],
                        mapped_line_labels, None, not self._static, occurrence=self._occurrence_id)
 
@@ -3214,8 +3388,9 @@ class Circuit(object):
         None
         """
         assert(not self._static), "Cannot edit a read-only circuit!"
-        assert(set(order) == set(self._line_labels)), "The line labels must be the same!"
-        self._line_labels = tuple(order)
+        order_str = _coerce_line_labels(order)
+        assert(set(order_str) == set(self._line_labels)), "The line labels must be the same!"
+        self._line_labels = order_str
 
     def reorder_lines(self, order: Sequence[_Label]) -> Circuit:
         """
@@ -3258,16 +3433,19 @@ class Circuit(object):
         bool
             True if the line is idling. False otherwise.
         """
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            return False
         if self._static:
             layers = [x for x in self._labels if x not in idle_layer_labels] if idle_layer_labels else self._labels
             all_sslbls = None if any([layer.sslbls is None for layer in layers]) \
-                else set([sslbl for layer in layers for sslbl in layer.sslbls])
+                else set([str(sslbl) for layer in layers for sslbl in layer.sslbls])
         else:
-            all_sslbls = _sslbls_of_nested_lists_of_simple_labels(self._labels, idle_layer_labels)  # None or a set
+            raw_sslbls = _sslbls_of_nested_lists_of_simple_labels(self._labels, idle_layer_labels)  # None or a set
+            all_sslbls = None if raw_sslbls is None else {str(sslbl) for sslbl in raw_sslbls}
 
         if all_sslbls is None:
             return False  # no lines are idling
-        return bool(line_label not in all_sslbls)
+        return bool(str(line_label) not in all_sslbls)
 
     def idling_lines(self, idle_layer_labels=None):
         """
@@ -3285,12 +3463,15 @@ class Circuit(object):
         -------
         tuple
         """
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            return ()
         if self._static:
             layers = [x for x in self._labels if x not in idle_layer_labels] if idle_layer_labels else self._labels
             all_sslbls = None if any([layer.sslbls is None for layer in layers]) \
-                else set([sslbl for layer in layers for sslbl in layer.sslbls])
+                else set([str(sslbl) for layer in layers for sslbl in layer.sslbls])
         else:
-            all_sslbls = _sslbls_of_nested_lists_of_simple_labels(self._labels, idle_layer_labels)  # None or a set
+            raw_sslbls = _sslbls_of_nested_lists_of_simple_labels(self._labels, idle_layer_labels)  # None or a set
+            all_sslbls = None if raw_sslbls is None else {str(sslbl) for sslbl in raw_sslbls}
 
         if all_sslbls is None:
             return ()
@@ -3315,14 +3496,18 @@ class Circuit(object):
         None
         """
         assert(not self._static),"Cannot edit a read-only circuit!"
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            return  # deferred-register circuit has no explicit idling lines to delete
 
         if idle_layer_labels:
             assert(all([_Label(x).sslbls is None for x in idle_layer_labels])), "Idle layer labels must be *global*"
 
-        all_sslbls = _sslbls_of_nested_lists_of_simple_labels(self._labels, idle_layer_labels)  # None or a set
+        raw_sslbls = _sslbls_of_nested_lists_of_simple_labels(self._labels, idle_layer_labels)  # None or a set
 
-        if all_sslbls is None:
+        if raw_sslbls is None:
             return  # no lines are idling
+
+        all_sslbls = {str(sslbl) for sslbl in raw_sslbls}
 
         #All we need to do is update line_labels since there aren't any labels
         # to remove in self._labels (as all the lines are idling)
@@ -3704,8 +3889,9 @@ class Circuit(object):
             return layer_lbl  # all qubits used - no idles to pad
 
         components = list(layer_lbl.components)
+        layer_sslbls_str = {str(q) for q in layer_lbl.sslbls}
         for line_lbl in self._line_labels:
-            if line_lbl not in layer_lbl.sslbls:
+            if line_lbl not in layer_sslbls_str:
                 components.append(_Label(idle_gate_name, line_lbl))
         return _Label(components)
 
@@ -3973,10 +4159,21 @@ class Circuit(object):
 
         return sum([cnt(layer_lbl) for layer_lbl in self._labels])
 
+    def _grid_line_labels(self):
+        """Line labels to display in ASCII grid rendering (handles '@(*)' with labelled gates)."""
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            targets = self.targets
+            if targets:
+                return tuple(sorted(targets, key=_line_label_sort_key))
+            return (POVM_TARGET_DEFER,)
+        return self._line_labels
+
     def _togrid(self, identity_name: str):
         """ return a list-of-lists rep? """
         d = self.num_layers
-        line_items = [[_Label(identity_name, ll)] * d for ll in self._line_labels]
+        grid_lines = self._grid_line_labels()
+        line_to_idx = {ll: idx for idx, ll in enumerate(grid_lines)}
+        line_items = [[_Label(identity_name, ll)] * d for ll in grid_lines]
 
         for ilayer in range(len(self._labels)):
             for layercomp in self._layer_components(ilayer):
@@ -3990,19 +4187,24 @@ class Circuit(object):
                 else:  # layercomp must be a list (and _static == False)
                     comp_label = _Label(layercomp)
                     comp_sslbls = _sslbls_of_nested_lists_of_simple_labels(layercomp)
-                if comp_sslbls is None: comp_sslbls = self._line_labels
-                for sslbl in comp_sslbls:
-                    lineIndx = self._line_labels.index(sslbl)  # replace w/dict for speed...
-                    line_items[lineIndx][ilayer] = comp_label
+                if comp_sslbls is None or comp_sslbls == (POVM_TARGET_DEFER,):
+                    comp_sslbls_str = grid_lines
+                else:
+                    comp_sslbls_str = tuple(str(q) for q in comp_sslbls)
+                for sslbl in comp_sslbls_str:
+                    if sslbl in line_to_idx:
+                        line_items[line_to_idx[sslbl]][ilayer] = comp_label
         return line_items
 
     def __str__(self):
         """
         A text rendering of the circuit.
         """
+        grid_lines = self._grid_line_labels()
+        num_grid_lines = len(grid_lines)
 
         # If it's a circuit over no lines, return an empty string
-        if self.num_lines == 0: return ''
+        if num_grid_lines == 0: return ''
 
         s = ''
         Ctxt = 'C'
@@ -4011,7 +4213,7 @@ class Circuit(object):
 
         def abbrev(lbl, k):  # assumes a simple label w/ name & qubits
             """ Returns what to print on line 'k' for label 'lbl' """
-            lbl_qubits = lbl.qubits if (lbl.qubits is not None) else self._line_labels
+            lbl_qubits = tuple(str(q) for q in lbl.qubits) if (lbl.qubits is not None) else grid_lines
             nqubits = len(lbl_qubits)
             if nqubits == 1 and lbl.name is not None:
                 if isinstance(lbl, _CircuitLabel):  # HACK
@@ -4021,12 +4223,12 @@ class Circuit(object):
                 else:
                     return lbl.name
             elif lbl.name in ('CNOT', 'Gcnot') and nqubits == 2:  # qubit indices = (control,target)
-                if k == self._line_labels.index(lbl_qubits[0]):
+                if k == grid_lines.index(lbl_qubits[0]):
                     return Ctxt + str(lbl_qubits[1])
                 else:
                     return Ttxt + str(lbl_qubits[0])
             elif lbl.name in ('CPHASE', 'Gcphase') and nqubits == 2:
-                if k == self._line_labels.index(lbl_qubits[0]):
+                if k == grid_lines.index(lbl_qubits[0]):
                     otherqubit = lbl_qubits[1]
                 else:
                     otherqubit = lbl_qubits[0]
@@ -4038,23 +4240,21 @@ class Circuit(object):
 
         line_items = self._togrid(identityName)
         max_labellen = [max([len(abbrev(line_items[i][j], i))
-                             for i in range(0, self.num_lines)])
+                             for i in range(0, num_grid_lines)])
                         for j in range(0, self.num_layers)]
 
-        max_linelabellen = max([len(str(llabel)) for llabel in self._line_labels])
+        max_linelabellen = max([len(str(llabel)) for llabel in grid_lines])
 
-        for i in range(self.num_lines):
-            s += 'Qubit {} '.format(self._line_labels[i]) + ' ' * \
-                (max_linelabellen - len(str(self._line_labels[i]))) + '---'
+        for i in range(num_grid_lines):
+            s += 'Qubit {} '.format(grid_lines[i]) + ' ' * \
+                (max_linelabellen - len(str(grid_lines[i]))) + '---'
             for j, maxlbllen in enumerate(max_labellen):
                 if line_items[i][j].name == identityName:
-                    # Replace with special idle print at some point
-                    #s += '-'*(maxlbllen+3) # 1 for each pipe, 1 for joining dash
                     s += '|' + ' ' * (maxlbllen) + '|-'
                 else:
                     lbl = abbrev(line_items[i][j], i)
                     pad = maxlbllen - len(lbl)
-                    s += '|' + ' ' * int(_np.floor(pad / 2)) + lbl + ' ' * int(_np.ceil(pad / 2)) + '|-'  # + '-'*pad
+                    s += '|' + ' ' * int(_np.floor(pad / 2)) + lbl + ' ' * int(_np.ceil(pad / 2)) + '|-'
             s += '--\n'
 
         return s
@@ -4081,7 +4281,7 @@ class Circuit(object):
         line_strings = circuit_string.split('\n')
         nLines = len(line_strings)  # e.g., number of qubits
         lineLen = len(line_strings[0])
-        assert(nLines == self.num_lines)  # this is assumed...
+        assert(nLines == len(self._grid_line_labels()))  # this is assumed...
         assert(all([len(linestr) == lineLen for linestr in line_strings]))  # assume all lines have same length
 
         iSegment = iStart = iEnd = 0
@@ -4177,45 +4377,49 @@ class Circuit(object):
             gate_name_conversions = _itgs.standard_gatenames_stim_conversions()
         line_labels = self._line_labels
 
+        if line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError(
+                f"Cannot convert a circuit with deferred line labels '@({POVM_TARGET_DEFER})' to a stim Tableau. "
+                "Specify explicit line_labels first, e.g. Circuit(circuit, line_labels=...)."
+            )
+
         if num_qubits is None:
-            assert line_labels != ('*',), "Cannot convert circuits with placeholder line label to stim Tableau unless number of qubits is specified."
-            num_qubits=len(line_labels)
+            num_qubits = len(line_labels)
 
-        if qubit_label_conversions is None: #attempt to infer this.
-            assert len(line_labels)<=num_qubits, 'More line labels specified than qubits, cannot infer qubit label conversion mapping.'
+        if qubit_label_conversions is None:  # attempt to infer this.
+            assert len(line_labels) <= num_qubits, 'More line labels specified than qubits, cannot infer qubit label conversion mapping.'
 
-            #case 1: qubit labels are monotonically increasing integers and span a range of length num_qubits.
-            if all([isinstance(lbl, int) for lbl in line_labels]) and all([(line_labels[i+1]-line_labels[i])>0 for i in range(len(line_labels)-1)]):
-                if len(line_labels) == num_qubits or max(line_labels)>num_qubits:
-                    qubit_label_conversions = {lbl:i for i, lbl in enumerate(line_labels)}
-                elif max(line_labels)<=num_qubits:
-                    qubit_label_conversions = {lbl:lbl for lbl in line_labels}
+            # Case 1: digit string labels representing monotonically increasing integers.
+            if all(lbl.isdigit() for lbl in line_labels):
+                int_line_labels = [int(lbl) for lbl in line_labels]
+                if all((int_line_labels[i + 1] - int_line_labels[i]) > 0 for i in range(len(line_labels) - 1)):
+                    if len(int_line_labels) == num_qubits or max(int_line_labels) > num_qubits:
+                        qubit_label_conversions = {lbl: i for i, lbl in enumerate(line_labels)}
+                    elif max(int_line_labels) <= num_qubits:
+                        qubit_label_conversions = {lbl: val for lbl, val in zip(line_labels, int_line_labels)}
 
-            #Case 2: qubit labels are strings of the form 'Qi' or 'qi' where the i's are string representations of integers otherwise matching the constraints of
-            #case 1.
-            elif all([isinstance(lbl,str) for lbl in line_labels]):
-                if all([lbl[0]=='Q' or lbl[0]=='q' for lbl in line_labels]) and all([lbl[1:].isnumeric() for lbl in line_labels]):
-                    int_line_labels = [int(lbl[1:]) for lbl in line_labels]
-                    if all([(int_line_labels[i+1] - int_line_labels[i])>0 for i in range(len(line_labels)-1)]):
-                        if len(int_line_labels) == num_qubits or max(int_line_labels)>num_qubits:
-                            qubit_label_conversions = {lbl:i for i, lbl in enumerate(line_labels)}
-                        elif max(int_line_labels)<=num_qubits:
-                            qubit_label_conversions = {str(lbl):lbl for lbl in int_line_labels}
-            else:
-                raise ValueError(f'Unsupported line_label type {type(line_labels[0])}, only str or int supported.')
+            # Case 2: strings of the form 'Qi' or 'qi' with monotonically increasing integer suffixes.
+            elif all(len(lbl) >= 2 and lbl[0] in ('Q', 'q') and lbl[1:].isnumeric() for lbl in line_labels):
+                int_line_labels = [int(lbl[1:]) for lbl in line_labels]
+                if all((int_line_labels[i + 1] - int_line_labels[i]) > 0 for i in range(len(line_labels) - 1)):
+                    if len(int_line_labels) == num_qubits or max(int_line_labels) > num_qubits:
+                        qubit_label_conversions = {lbl: i for i, lbl in enumerate(line_labels)}
+                    elif max(int_line_labels) <= num_qubits:
+                        qubit_label_conversions = {lbl: val for lbl, val in zip(line_labels, int_line_labels)}
 
-            if qubit_label_conversions is None: #then no automatic conversion was inferred.
+            if qubit_label_conversions is None:  # then no automatic conversion was inferred.
                 msg = 'Unable to infer a mapping from line labels of this circuit into integers in the range [0,N-1] '\
                       +'as required for conversion to a stim.Tableau object. Please see the docstring for this method for the '\
                       +'supported automatic inferencing. Please manually specify a qubit_label_conversions dictionary.'
                 raise RuntimeError(msg)
-        else: #validate qubit_label_conversion dictionary has the keys we need.
+        else:  # validate qubit_label_conversion dictionary has the keys we need (accept int or str keys).
+            qubit_label_conversions = {str(k): v for k, v in qubit_label_conversions.items()}
             msg = 'qubit_label_conversions does not contain keys for all of the line_labels in this circuit.'
             assert all([lbl in qubit_label_conversions for lbl in line_labels]), msg
             msg1 = 'All qubit_label_conversions values should be ints in the range [0, num_qubits-1]'
-            assert all([isinstance(val,int) and (0 <= val <=num_qubits-1) for val in qubit_label_conversions.values()]), msg1
+            assert all([isinstance(val, int) and (0 <= val <= num_qubits - 1) for val in qubit_label_conversions.values()]), msg1
 
-        stim_layers=[]
+        stim_layers = []
 
         if self._static:
             circuit_layers = [layer.components for layer in self._labels]
@@ -4226,7 +4430,7 @@ class Circuit(object):
             stim_layer = empty_tableau.copy()
             for sub_lbl in layer:
                 temp = gate_name_conversions[sub_lbl.name]
-                stim_layer.append(temp, [qubit_label_conversions[qubit_lbl] for qubit_lbl in sub_lbl.qubits])
+                stim_layer.append(temp, [qubit_label_conversions[str(qubit_lbl)] for qubit_lbl in sub_lbl.qubits])
             stim_layers.append(stim_layer)
         return stim_layers
 
@@ -4339,19 +4543,21 @@ class Circuit(object):
             gatename_conversion = _itgs.standard_gatenames_cirq_conversions()
             if wait_duration is not None:
                 gatename_conversion[idle_gate_name] = cirq.WaitGate(wait_duration)
-        #conversion does not work is the line labels are none, or the line labels are not a subset
-        #of the keys for qubit_conversion (indicating there isn't a corresponding mapping into cirq objects).
-        msg1 = 'Conversion to cirq does not work with circuits w/placeholder * line label.'
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError(
+                f"Cannot convert a circuit with deferred line labels '@({POVM_TARGET_DEFER})' to Cirq. "
+                "Specify explicit line_labels first, e.g. Circuit(circuit, line_labels=...)."
+            )
+        qubit_conversion_str = {str(k): v for k, v in qubit_conversion.items()}
         msg2 = 'Missing qubit conversions, some line labels have no corresponding cirq conversion in qubit_conversions.'
-        assert self._line_labels != ('*',), msg1
-        assert set(self._line_labels).issubset(set(qubit_conversion.keys())), msg2
+        assert set(self._line_labels).issubset(set(qubit_conversion_str.keys())), msg2
 
         moments = []
         for i in range(self.num_layers):
             layer = self.layer_with_idles(i, idle_gate_name)
             operations = []
             for gate in layer:
-                qubits = tuple(map(qubit_conversion.get, gate.qubits))
+                qubits = tuple(qubit_conversion_str.get(str(q)) for q in gate.qubits)
                 if gate.name == mcm_label:
                     assert len(qubits) == 1, \
                         f"Mid-circuit measurement label '{mcm_label}' is only supported acting on a single qubit at a time, but got {gate}."
@@ -4911,23 +5117,31 @@ class Circuit(object):
             A quil string.
         """
 
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError(
+                f"Cannot convert a circuit with deferred line labels '@({POVM_TARGET_DEFER})' to Quil. "
+                "Specify explicit line_labels first, e.g. Circuit(circuit, line_labels=...)."
+            )
+
         # create standard conversations.
         if gatename_conversion is None:
             gatename_conversion = _itgs.standard_gatenames_quil_conversions()
         if qubit_conversion is None:
             # To tell us whether we have found a standard qubit labelling type.
             standardtype = False
-            # Must first check they are strings, because cannot query q[0] for int q.
-            if all([isinstance(q, str) for q in self._line_labels]):
-                if all([q[0] == 'Q' for q in self._line_labels]):
-                    standardtype = True
-                    qubit_conversion = {llabel: int(llabel[1:]) for llabel in self._line_labels}
-            if all([isinstance(q, int) for q in self._line_labels]):
-                qubit_conversion = {q: q for q in self._line_labels}
+            if all(len(q) >= 2 and q[0] == 'Q' and q[1:].isdigit() for q in self._line_labels):
+                standardtype = True
+                qubit_conversion = {llabel: int(llabel[1:]) for llabel in self._line_labels}
+            elif all(q.isdigit() for q in self._line_labels):
+                qubit_conversion = {q: int(q) for q in self._line_labels}
                 standardtype = True
             if not standardtype:
                 raise ValueError(
                     "No standard qubit labelling conversion is available! Please provide `qubit_conversion`.")
+        else:
+            qubit_conversion = {str(k): v for k, v in qubit_conversion.items()}
+        if readout_conversion is not None:
+            readout_conversion = {str(k): v for k, v in readout_conversion.items()}
 
         if num_qubits is None:
             num_qubits = len(self._line_labels)
@@ -4958,7 +5172,7 @@ class Circuit(object):
 
             # Go through the (non-self.identity) gates in the layer and convert them to quil
             for gate in layer.components:
-                gate_qubits = gate.qubits if (gate.qubits is not None) else self._line_labels
+                gate_qubits = tuple(str(q) for q in gate.qubits) if (gate.qubits is not None) else self._line_labels
                 assert(len(gate_qubits) <= 2 or gate.qubits is None), \
                     'Gate on more than 2 qubits given; this is currently not supported!'
 
@@ -5067,6 +5281,12 @@ class Circuit(object):
             a Qiskit QuantumCircuit corresponding to the pyGSTi circuits.
         """
 
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError(
+                f"Cannot convert a circuit with deferred line labels '@({POVM_TARGET_DEFER})' to Qiskit. "
+                "Specify explicit line_labels first, e.g. Circuit(circuit, line_labels=...)."
+            )
+
         qiskit = _check_qiskit_version('Circuit.convert_to_qiskit()')
 
         depth = self.depth
@@ -5075,9 +5295,11 @@ class Circuit(object):
             num_qubits = self.width
 
         if qubit_conversion is None:
-            qubit_conversion = {label: label for label in self.line_labels}
+            qubit_conversion = {label: (int(label) if label.isdigit() else label) for label in self.line_labels}
         elif qubit_conversion == 'remove-Q':
-            qubit_conversion = {label: (int(label[1:]) if (isinstance(label, str) and label[0]=='Q' and label[1:].isnumeric()) else label) for label in self.line_labels}
+            qubit_conversion = {label: (int(label[1:]) if (isinstance(label, str) and len(label) >= 2 and label[0] == 'Q' and label[1:].isnumeric()) else (int(label) if isinstance(label, str) and label.isdigit() else label)) for label in self.line_labels}
+        else:
+            qubit_conversion = {str(k): v for k, v in qubit_conversion.items()}
         assert isinstance(qubit_conversion, dict)
 
         # Currently only using 'Iz' as valid intermediate measurement ('IM') label.
@@ -5117,12 +5339,12 @@ class Circuit(object):
             for gate in layer:
                 if gate.name == 'Iz':
                     assert len(gate.qubits) == 1, f'Mid-circuit measurements are currently only defined for 1 qubit, but gate {gate} uses {len(gate.qubits)} qubits.'
-                    qiskit_qc.measure(qubit_conversion[gate.qubits[0]], cr[num_IMs_used])
+                    qiskit_qc.measure(qubit_conversion[str(gate.qubits[0])], cr[num_IMs_used])
                     im_dict[num_IMs_used] = gate.qubits
                     num_IMs_used += 1
                 else:
                     qiskit_gate, qiskit_gate_name, is_standard_gate = qiskit_gate_conversion[gate.name]
-                    qiskit_qubits = [qubit_conversion[qubit] for qubit in gate.qubits]
+                    qiskit_qubits = [qubit_conversion[str(qubit)] for qubit in gate.qubits]
                     qiskit_qc.append(qiskit_gate(*(gate.args)), qiskit_qubits, copy=False)
             
             if block_between_layers:
@@ -5146,7 +5368,7 @@ class Circuit(object):
                     raise ValueError(f"unknown string option for 'qubits_to_measure': {qubits_to_measure}")
 
             elif isinstance(qubits_to_measure, list):
-                qiskit_qubits_to_measure = [qubit_conversion[qubit] for qubit in qubits_to_measure]
+                qiskit_qubits_to_measure = [qubit_conversion[str(qubit)] for qubit in qubits_to_measure]
                 qiskit_qc.barrier()
                 qiskit_qc.measure(qiskit_qubits_to_measure, cr[num_IMs:])
                 ordered_data_indices = [q + num_IMs for q in qiskit_qubits_to_measure]
@@ -5228,23 +5450,29 @@ class Circuit(object):
             An openqasm string.
         """
 
+        if self._line_labels == (POVM_TARGET_DEFER,):
+            raise ValueError(
+                f"Cannot convert a circuit with deferred line labels '@({POVM_TARGET_DEFER})' to OpenQASM. "
+                "Specify explicit line_labels first, e.g. Circuit(circuit, line_labels=...)."
+            )
+
         # create standard conversations.
         if gatename_conversion is None:
             gatename_conversion, gateargs_map = _itgs.standard_gatenames_openqasm_conversions(standard_gates_version)
         if qubit_conversion is None:
             # To tell us whether we have found a standard qubit labelling type.
             standardtype = False
-            # Must first check they are strings, because cannot query q[0] for int q.
-            if all([isinstance(q, str) for q in self._line_labels]):
-                if all([q[0] == 'Q' for q in self._line_labels]):
-                    standardtype = True
-                    qubit_conversion = {llabel: int(llabel[1:]) for llabel in self._line_labels}
-            if all([isinstance(q, int) for q in self._line_labels]):
-                qubit_conversion = {q: q for q in self._line_labels}
+            if all(len(q) >= 2 and q[0] == 'Q' and q[1:].isdigit() for q in self._line_labels):
+                standardtype = True
+                qubit_conversion = {llabel: int(llabel[1:]) for llabel in self._line_labels}
+            elif all(q.isdigit() for q in self._line_labels):
+                qubit_conversion = {q: int(q) for q in self._line_labels}
                 standardtype = True
             if not standardtype:
                 raise ValueError(
                     "No standard qubit labelling conversion is available! Please provide `qubit_conversion`.")
+        else:
+            qubit_conversion = {str(k): v for k, v in qubit_conversion.items()}
 
         if num_qubits is None:
             num_qubits = len(self._line_labels)
@@ -5281,7 +5509,7 @@ class Circuit(object):
 
             # Go through the (non-self.identity) gates in the layer and convert them to openqasm
             for gate in layer.components:
-                gate_qubits = gate.qubits if (gate.qubits is not None) else self._line_labels
+                gate_qubits = tuple(str(q) for q in gate.qubits) if (gate.qubits is not None) else self._line_labels
                 assert(len(gate_qubits) <= 2), 'Gates on more than 2 qubits given; this is currently not supported!'
 
                 # Find the openqasm for the gate.
@@ -5326,13 +5554,13 @@ class Circuit(object):
                     assert 'Iz' in gate.name.__str__() or 'Ipc' in gate.name.__str__(), "Only mid-circuit Z basis measurement 'Iz' and various parity checks 'Ipc' supported at present."
                     if gate.name.__str__() == 'Iz':
                         assert len(gate.qubits) == 1
-                        q = gate.qubits[0]
+                        q = str(gate.qubits[0])
                         # classical_bit = num_IMs_used
                         openqasm_for_gate = "measure q[{0}] -> cr[{1}];\n".format(str(qubit_conversion[q]), num_IMs_used)
                         num_IMs_used += 1
                     elif gate.name.__str__() == 'Izr':
                         assert len(gate.qubits) == 1
-                        q = gate.qubits[0]
+                        q = str(gate.qubits[0])
                         # classical_bit = num_IMs_used
                         openqasm_for_gate = "measure q[{0}] -> cr[{1}];\n".format(str(qubit_conversion[q]), num_IMs_used)
                         openqasm_for_gate += "reset q[{0}];\n".format(str(qubit_conversion[q]))
@@ -5341,7 +5569,7 @@ class Circuit(object):
                         assert auxiliary_lookup is not None, "Parity check 'Ipc' requires an ancilla, did you forget to set 'ancilla_label'?"
                         openqasm_for_gate = ""
                         for control in gate.qubits:
-                            openqasm_for_gate += 'cx q[{0}], q[{1}];\n'.format(str(qubit_conversion[control]), auxiliary_lookup[gate.qubits])
+                            openqasm_for_gate += 'cx q[{0}], q[{1}];\n'.format(str(qubit_conversion[str(control)]), auxiliary_lookup[gate.qubits])
                             if block_between_gates:
                                 openqasm_for_gate += 'barrier '
                                 for q in self._line_labels[:-1]:

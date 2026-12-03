@@ -131,9 +131,10 @@ def _transpile_batch(
                 num_IMs + (
                     int(label[1:]) if (
                         isinstance(label, str)
+                        and len(label) >= 2
                         and label[0] == 'Q'
                         and label[1:].isnumeric()
-                    ) else label
+                    ) else (int(label) if isinstance(label, str) and label.isdigit() else label)
                 )
                 for label in circ.line_labels
             ]

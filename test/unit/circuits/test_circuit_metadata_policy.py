@@ -48,7 +48,7 @@ class CircuitMetadataPolicyTester(BaseCase):
     def _base(self):
         layer_list = [('Gx', 0), ('Gy', 0), ('Gz', 0)]
         c = Circuit(layer_list, line_labels=(0,), occurrence=7, compilable_layer_indices=(1,))
-        self.assertEqual(c.occurrence, 7)
+        self.assertEqual(c.occurrence, '7')
         self.assertEqual(c.compilable_layer_indices, (1,))
         return c
 
@@ -56,7 +56,7 @@ class CircuitMetadataPolicyTester(BaseCase):
         for case_id, operation, occ_kept, cmp_kept in CASES:
             with self.subTest(case=case_id):
                 out = operation(self._base())
-                self.assertEqual(out.occurrence, 7 if occ_kept else None)
+                self.assertEqual(out.occurrence, '7' if occ_kept else None)
                 self.assertEqual(out.compilable_layer_indices, (1,) if cmp_kept else ())
 
     # ---- how `+` propagates compilable_layer_indices (#758) ----

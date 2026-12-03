@@ -9,13 +9,37 @@
 #***************************************************************************************************
 
 from pygsti.baseobjs import label as _lbl
+from .constants import POVM_TARGET_DEFER
 import sys
+import warnings as _warnings
 
 
-# The two helpers below are imported by fastcircuitparser.pyx as well; a change here
+# The helpers below are imported by fastcircuitparser.pyx as well; a change here
 # changes the Cython parser's behavior too.
 def _to_int_or_strip(x):
     return int(x) if x.strip().isdigit() else x.strip()
+
+
+def _strip_multops(code):
+    """Strip canonical '⋅' (U+22C5) and deprecated '*' multiplication ops (preserving ':*')."""
+    if '\u22c5' in code:
+        code = code.replace('\u22c5', '')
+    if '*' in code:
+        out = []
+        deprecated_found = False
+        for idx, ch in enumerate(code):
+            if ch == '*' and (idx == 0 or code[idx - 1] != ':'):
+                deprecated_found = True
+            else:
+                out.append(ch)
+        if deprecated_found:
+            _warnings.warn(
+                "Using '*' as a multiplication operator in circuit strings is deprecated "
+                "and will be removed in pyGSTi 0.12; use '⋅' (U+22C5) or omit the operator.",
+                DeprecationWarning, stacklevel=3
+            )
+        code = ''.join(out)
+    return code
 
 
 def _layer_is_canonical(lbls_list):
@@ -50,12 +74,12 @@ def parse_circuit(code, create_subcircuits=True, integerize_sslbls=True):
         code, *extras = code.split('@')
         labels = extras[0].strip("( )")  # remove opening and closing parenthesis
         if len(labels) > 0:
-            labels = tuple(map(_to_int_or_strip, labels.split(',')))
+            labels = tuple(x.strip() for x in labels.split(','))
         else:
             labels = ()  # no labels
 
         if len(extras) > 1:
-            occurrence_id = _to_int_or_strip(extras[1])
+            occurrence_id = extras[1].strip()
         else:
             occurrence_id = None
     else:
@@ -71,7 +95,8 @@ def parse_circuit(code, create_subcircuits=True, integerize_sslbls=True):
     else: interlayer_marker = u''  # matches nothing
 
     result = []; interlayer_marker_inds = []
-    code = code.replace('*', '')  # multiplication is implicit (no need for '*' ops)
+    if '\u22c5' in code or '*' in code:
+        code = _strip_multops(code)
     i = 0; end = len(code); segment = 0
 
     while i < end:
@@ -233,6 +258,11 @@ def _get_next_simple_lbl(s, start, end, integerize_sslbls, segment):
     while i < end and s[i] == u':':
         i += 1
         last = i
+        if i < end and s[i] == POVM_TARGET_DEFER:
+            i += 1
+            sslbls.append(POVM_TARGET_DEFER)
+            last = i
+            continue
         is_int = True
         while i < end:
             c = s[i]
