@@ -2615,7 +2615,7 @@ def _compute_1d_reference_values(target_model: _ExplicitOpModel, gopped_models: 
 
             # Get basis for this operation.
             op_basis = basis # start with the model's basis
-            if (basis.dim != X.shape[0] and isinstance(basis, _tools.TensorProdBasis)
+            if (basis.dim != X.shape[0] and isinstance(basis, _baseobjs.TensorProdBasis)
                 and basis.component_bases[0].dim == X.shape[0]):
                 # use first component of a TensorProdBasis if a smaller dim is needed and matches.
                 op_basis = basis.component_bases[0]
