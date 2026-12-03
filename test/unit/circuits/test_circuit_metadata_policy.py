@@ -101,22 +101,18 @@ class CircuitMetadataPolicyTester(BaseCase):
         v = Circuit("GzGi@(0)")
         self.assertEqual((u + v).str, "GxGyGzGi@(0)")
 
-    def test_mul_repeat_raises_when_occurrence_is_set(self):
-        # SURPRISE: Circuit.repeat (hence __mul__) parses self.str via str.split('@')
-        # and unpacks exactly two parts.  An occurrence id appends a second '@'
-        # separator (e.g. 'Gx:0@(0)@7'), so multiplying any circuit that has an
-        # occurrence set raises ValueError instead of returning a circuit.
+    def test_mul_repeat_works_when_occurrence_is_set(self):
+        # Previously crashed with "too many values to unpack" because repeat split a cached string on '@'.
         c = self._base()
-        with self.assertRaisesRegex(ValueError, r"too many values to unpack"):
-            c * 2
+        out = c * 2
+        self.assertIsNone(out.occurrence)
+        self.assertEqual(out.compilable_layer_indices, (1, 4))
 
-    def test_mul_repeat_drops_compilable_indices_when_no_occurrence(self):
-        # Companion pin: with occurrence unset, __mul__ works and drops the
-        # compilable_layer_indices metadata.
+    def test_mul_repeat_preserves_compilable_indices(self):
         c = Circuit([('Gx', 0), ('Gy', 0)], line_labels=(0,), compilable_layer_indices=(1,))
         out = c * 2
         self.assertIsNone(out.occurrence)
-        self.assertEqual(out.compilable_layer_indices, ())
+        self.assertEqual(out.compilable_layer_indices, (1, 3))
 
     def test_getitem_single_layer_returns_label_not_circuit(self):
         out = self._base()[1]

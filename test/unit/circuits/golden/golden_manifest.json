@@ -28,7 +28,7 @@
     "len": 0,
     "line_labels": "('*',)",
     "occurrence": "None",
-    "str": "{}",
+    "str": "{}@(*)",
     "tup": "()"
   },
   "empty_with_lines": {
@@ -52,7 +52,7 @@
     "len": 1,
     "line_labels": "('*',)",
     "occurrence": "None",
-    "str": "[]",
+    "str": "[]@(*)",
     "tup": "(Label(()),)"
   },
   "long_periodic": {
@@ -84,7 +84,7 @@
     "len": 3,
     "line_labels": "('*',)",
     "occurrence": "None",
-    "str": "GxGxGy",
+    "str": "GxGxGy@(*)",
     "tup": "(Label('Gx'), Label('Gx'), Label('Gy'))"
   },
   "string_lines": {
@@ -100,7 +100,7 @@
     "len": 1,
     "line_labels": "('*',)",
     "occurrence": "None",
-    "str": "(GxGy)^2",
+    "str": "(GxGy)^2@(*)",
     "tup": "(CircuitLabel('',(Label('Gx'), Label('Gy')),None,2,0.0),)"
   }
 }

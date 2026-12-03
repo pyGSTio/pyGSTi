@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 import copy as _copy
 import itertools as _itertools
+import math as _math
+import re as _re
 import warnings as _warnings
 
 import numpy as _np
@@ -229,24 +231,99 @@ def _extract_explicit_targets(obj) -> frozenset[str]:
     return frozenset(str(q) for q in raw if str(q) != POVM_TARGET_DEFER)
 
 
+_GRAMMAR_NAME_RE = _re.compile(r'^(?:[GIM][a-z0-9_]*|rho[a-z0-9_]*|\{[a-z0-9_()]+\})$')
+_GRAMMAR_ARG_STR_RE = _re.compile(r'^[a-z0-9_Q./-]+$')
+_GRAMMAR_FLOAT_RE = _re.compile(r'^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$')
+
+
+def _warn_out_of_grammar(detail: str):
+    _warnings.warn(
+        f"Circuit construct outside the circuit grammar ({detail}) is undefined behavior in pyGSTi 0.11 "
+        "and will raise an error in 0.12.",
+        UserWarning, stacklevel=4
+    )
+
+
+def _validate_circuit_grammar(layer_labels_objs):
+    """Validate every layer against the single circuit grammar (0.11 warns; 0.12 errors)."""
+    n_layers = len(layer_labels_objs)
+    for idx, layer in enumerate(layer_labels_objs):
+        if isinstance(layer, _CircuitLabel):
+            if len(layer.components) == 0:
+                _warn_out_of_grammar("empty CircuitLabel")
+            if layer.time < 0.0 or not _math.isfinite(layer.time):
+                _warn_out_of_grammar(f"invalid CircuitLabel time {layer.time!r}")
+            continue
+        if isinstance(layer, _LabelTupTup):
+            if getattr(layer, 'args', None):
+                _warn_out_of_grammar(f"layer-level arguments {layer.args!r} on {layer!r}")
+            if len(layer) == 0:
+                continue  # empty idle layer '[]' is valid
+            for comp in layer.components:
+                if isinstance(comp, _CircuitLabel):
+                    if len(comp.components) == 0:
+                        _warn_out_of_grammar("empty CircuitLabel")
+                    continue
+                if comp.IS_SIMPLE and isinstance(comp.name, str):
+                    if comp.name.startswith('rho') or comp.name.startswith('M'):
+                        _warn_out_of_grammar(f"prep or POVM {comp!r} inside a parallel layer")
+                _validate_simple_label_grammar(comp)
+            continue
+        # Simple layer
+        if layer.IS_SIMPLE and isinstance(layer.name, str):
+            if layer.name.startswith('rho') and idx != 0:
+                _warn_out_of_grammar(f"state preparation {layer!r} not in layer 0")
+            elif layer.name.startswith('M') and idx != n_layers - 1:
+                _warn_out_of_grammar(f"POVM {layer!r} not in final layer")
+        _validate_simple_label_grammar(layer)
+
+
+def _validate_simple_label_grammar(lbl):
+    if not isinstance(lbl, _Label) or not lbl.IS_SIMPLE:
+        return
+    name = lbl.name
+    if not isinstance(name, str) or not _GRAMMAR_NAME_RE.match(name):
+        _warn_out_of_grammar(f"label name {name!r}")
+    time = getattr(lbl, 'time', 0.0)
+    if not isinstance(time, (int, float, _np.floating, _np.integer)) or isinstance(time, bool) \
+       or not _math.isfinite(float(time)) or float(time) < 0.0:
+        _warn_out_of_grammar(f"label time {time!r} on {lbl!r}")
+    args = getattr(lbl, 'args', None)
+    if args:
+        for a in args:
+            if isinstance(a, bool):
+                _warn_out_of_grammar(f"boolean gate argument {a!r} on {lbl!r}")
+            elif isinstance(a, (int, float, _np.floating, _np.integer)):
+                if not _math.isfinite(float(a)):
+                    _warn_out_of_grammar(f"non-finite numeric gate argument {a!r} on {lbl!r}")
+            elif isinstance(a, str):
+                if len(a) == 0 or not _GRAMMAR_ARG_STR_RE.match(a) or _GRAMMAR_FLOAT_RE.match(a):
+                    _warn_out_of_grammar(f"non-lexable or numeric-string gate argument {a!r} on {lbl!r}")
+            else:
+                _warn_out_of_grammar(f"unsupported gate argument type {type(a).__name__} ({a!r}) on {lbl!r}")
+
+
 def _op_seq_str_suffix(line_labels, occurrence_id):
-    """ The suffix (after the first "@") of a circuit's string rep"""
+    """ The suffix (after the first "@") of a circuit's string rep (0.11 always emits '@(...)')."""
     if line_labels is None:
         line_labels = (POVM_TARGET_DEFER,)
+    base = "@(" + ','.join(map(str, line_labels)) + ")"
     if occurrence_id is None:
-        return "" if line_labels == (POVM_TARGET_DEFER,) else \
-            "@(" + ','.join(map(str, line_labels)) + ")"
-    else:
-        return "@(" + ','.join(map(str, line_labels)) + ")@" + str(occurrence_id)
+        return base
+    return base + "@" + str(occurrence_id)
 
 
 def _op_seq_to_str(seq, line_labels, occurrence_id, compilable_layer_indices):
-    """ Used for creating default string representations. """
+    """ Used for creating canonical string representations. """
     if len(seq) == 0:  # special case of empty operation sequence (for speed)
         return "{}" + _op_seq_str_suffix(line_labels, occurrence_id)
 
-    def process_lists(el): return el if not isinstance(el, list) else \
-        ('[%s]' % ''.join(map(str, el)) if (len(el) != 1) else str(el[0]))
+    def process_lists(el):
+        if isinstance(el, list):
+            return '[%s]' % ''.join(map(str, el)) if (len(el) != 1) else str(el[0])
+        if isinstance(el, _LabelTupTup) and len(el) == 1:
+            return str(el[0])
+        return el
 
     if len(compilable_layer_indices) == 0:
         return ''.join(map(str, map(process_lists, seq))) + _op_seq_str_suffix(line_labels, occurrence_id)
@@ -254,11 +331,6 @@ def _op_seq_to_str(seq, line_labels, occurrence_id, compilable_layer_indices):
         processed_seq = list(map(process_lists, seq))
         compilable_set = set(compilable_layer_indices)
         uncompilable_set = set(range(len(processed_seq))) - set(compilable_layer_indices)
-        # Mark whichever set is smaller, to keep the string short -- but only when
-        # marking the smaller one actually writes a marker.  An all-compilable
-        # circuit has an empty uncompilable set, so the '|' branch would emit
-        # nothing at all and the reader could not tell it from a circuit with no
-        # compilable layers.  Prefer '~' in that case and mark every layer.
         if not uncompilable_set or len(compilable_set) <= len(uncompilable_set):
             marker = '~'; marked_set = compilable_set
         else:
@@ -271,16 +343,15 @@ def _op_seq_to_str(seq, line_labels, occurrence_id, compilable_layer_indices):
 
 def _sort_layer_labels(label_list: list[ConcreteLabel]) -> tuple[_Label]:
     """
-    For every layer of the label list ensure that the gates mentioned within the
-    layer are sorted in increasing order of the qubits that the gate acts on.
-
-    `Note` that any two qubit gate acting on i, j will not be flipped to act on j,i.
-    
+    For every layer of the label list ensure single-component compound layers are unwrapped
+    and parallel gates within each layer are sorted by increasing target qubit.
     """
     sorted_labels_list = []
-    for layer_lbl in label_list: # type: ignore
+    for layer_lbl in label_list:  # type: ignore
         if not isinstance(layer_lbl, _Label):
             layer_lbl = _Label(layer_lbl)
+        if isinstance(layer_lbl, _LabelTupTup) and len(layer_lbl) == 1:
+            layer_lbl = layer_lbl[0]
         layer_lbl = layer_lbl.with_sorted_inner_labels()
         sorted_labels_list.append(layer_lbl)
     return tuple(sorted_labels_list)
@@ -370,7 +441,7 @@ class Circuit(object):
     @staticmethod
     def from_tuple(tup: Union[List, Tuple]):
         """
-        Creates a :class:`Circuit` from a tuple
+        Creates a :class:`Circuit` from a tuple (inverse of :attr:`tup`).
 
         Parameters
         ----------
@@ -381,11 +452,27 @@ class Circuit(object):
         -------
         Circuit
         """
+        tup = tuple(tup)
+        compilable_indices = None
+        if '__CMPLBL__' in tup:
+            ci = tup.index('__CMPLBL__')
+            compilable_indices = tup[ci + 1:]
+            tup = tup[:ci]
+        occurrence = None
         if '@' in tup:
             k = tup.index('@')
-            return Circuit(tup[0:k], tup[k + 1:])
+            layers = tup[:k]
+            rest = tup[k + 1:]
+            if '@' in rest:
+                k2 = rest.index('@')
+                line_labels = rest[:k2]
+                occurrence = rest[k2 + 1] if len(rest) > k2 + 1 else None
+            else:
+                line_labels = rest
+            return Circuit(layers, line_labels=line_labels, occurrence=occurrence,
+                           compilable_layer_indices=compilable_indices)
         else:
-            return Circuit(tup)
+            return Circuit(tup, compilable_layer_indices=compilable_indices)
 
     def __init__(self,
             layer_labels: Union[None, str, Iterable[Union[Iterable[_Label], _Label]]]=(),
@@ -492,13 +579,14 @@ class Circuit(object):
             boundary.
         """
         from pygsti.circuits.circuitparser import CircuitParser as _CircuitParser
+        if expand_subcircuits == "default":
+            expand_subcircuits = Circuit.default_expand_subcircuits
         layer_labels_objs = None  # layer_labels elements as Label objects (only if needed)
         if isinstance(layer_labels, str):
-            if stringrep is None:  # then take the given string as the initial string rep
-                stringrep = layer_labels
-                check = False  # no need to check whether this matches since we're parsing it now (below)
             cparser = _CircuitParser(); cparser.lookup = None
-            layer_labels, chk_labels, chk_occurrence, chk_compilable_inds = cparser.parse(layer_labels)
+            layer_labels, chk_labels, chk_occurrence, chk_compilable_inds = cparser.parse(
+                layer_labels, create_subcircuits=not expand_subcircuits
+            )
             if chk_labels is not None:
                 if line_labels == 'auto':
                     line_labels = chk_labels
@@ -517,13 +605,11 @@ class Circuit(object):
             if chk_compilable_inds is not None:
                 if compilable_layer_indices is None:  # Also acts as "auto"
                     compilable_layer_indices = chk_compilable_inds
-                elif compilable_layer_indices != chk_compilable_inds:
+                elif tuple(sorted(set(compilable_layer_indices))) != tuple(sorted(set(chk_compilable_inds))):
                     raise ValueError(("Error initializing Circuit: `compilable_layer_indices` and markers"
                                       " in `layer_labels` do not match: %s != %s")
                                      % (compilable_layer_indices, chk_compilable_inds))
 
-        if expand_subcircuits == "default":
-            expand_subcircuits = Circuit.default_expand_subcircuits
         if expand_subcircuits and layer_labels is not None:
             layer_labels_objs = tuple(_itertools.chain(*[x.expand_subcircuits() for x in map(_Label, layer_labels)]))
 
@@ -531,12 +617,15 @@ class Circuit(object):
         if stringrep is not None and (layer_labels is None or check):
             cparser = _CircuitParser()
             cparser.lookup = None  # lookup - functionality removed as it wasn't used
-            chk, chk_labels, chk_occurrence, chk_compilable_inds = cparser.parse(stringrep)  # tuple of Labels
+            chk, chk_labels, chk_occurrence, chk_compilable_inds = cparser.parse(
+                stringrep, create_subcircuits=not expand_subcircuits
+            )
             if expand_subcircuits and chk is not None:
                 chk = tuple(_itertools.chain(*[x.expand_subcircuits() for x in map(_Label, chk)]))
 
             if layer_labels is None:
                 layer_labels = chk
+                layer_labels_objs = chk
             else:  # check == True
                 if layer_labels_objs is None:
                     layer_labels_objs = tuple(map(_Label, layer_labels))
@@ -584,7 +673,7 @@ class Circuit(object):
             if chk_compilable_inds is not None:
                 if compilable_layer_indices is None:  # Also acts as "auto"
                     compilable_layer_indices = chk_compilable_inds
-                elif compilable_layer_indices != chk_compilable_inds:
+                elif tuple(sorted(set(compilable_layer_indices))) != tuple(sorted(set(chk_compilable_inds))):
                     raise ValueError(("Error initializing Circuit:  `compilable_layer_indices` and markers"
                                       " in `layer_labels` do not match: %s != %s")
                                      % (compilable_layer_indices, chk_compilable_inds))
@@ -662,28 +751,31 @@ class Circuit(object):
             if my_line_labels != ():
                 validate_line_labels(my_line_labels)
 
-        #Set compute self._labels, which is either a nested list of simple labels (non-static case)
-        #  or a tuple of Label objects (static case)
+        # Canonicalize single-component compound layers (B7) and validate against grammar (0.11 warn)
+        layer_labels_objs = _sort_layer_labels(layer_labels_objs)
+        if check:
+            _validate_circuit_grammar(layer_labels_objs)
+
+        # Set self._labels, which is either a nested list of simple labels (non-static case)
+        # or a tuple of canonical Label objects (static case).
+        # Build editable labels from expanded layer_labels_objs so editable=True respects expand_subcircuits (B19).
         if not editable:
-            if layer_labels_objs is None:
-                layer_labels_objs = map(_Label, layer_labels)
-            labels = _sort_layer_labels(layer_labels_objs)
-            layer_labels_objs = labels
+            labels = layer_labels_objs
         else:
             labels = [_label_to_nested_lists_of_simple_labels(layer_lbl)
-                      for layer_lbl in layer_labels]
+                      for layer_lbl in layer_labels_objs]
 
-        # check that all the compilable layer indices are valid
+        # check that all the compilable layer indices are valid and normalize (B20)
         if compilable_layer_indices is not None:
             max_layer_index = len(labels) - 1
             if any([(i < 0 or i > max_layer_index) for i in compilable_layer_indices]):
                 raise ValueError("Entry out of range in `compilable_layer_indices`!")
-            compilable_layer_indices_tup = tuple(compilable_layer_indices)
+            compilable_layer_indices_tup = tuple(sorted(set(compilable_layer_indices)))
         else:
             compilable_layer_indices_tup = ()
 
         #Set *all* class attributes (separated so can call bare_init separately for fast internal creation)
-        self._bare_init(labels, my_line_labels, editable, name, stringrep,
+        self._bare_init(labels, my_line_labels, editable, name, None,
                         occurrence, compilable_layer_indices_tup)
         return
 
@@ -705,11 +797,9 @@ class Circuit(object):
         if self._static:
             self._hashable_tup = self.tup #if static precompute and cache the hashable circuit tuple.
             self._hash = hash(self._hashable_tup)
-            self._str = stringrep
         else:
             self._hashable_tup = None
             self._hash = None
-            self._str = None # can be None (lazy generation)
         self._name = name  # can be None
         #self._times = None  # for FUTURE expansion
         self.auxinfo = {}  # for FUTURE expansion / user metadata
@@ -729,11 +819,9 @@ class Circuit(object):
         if self._static:
             self._hashable_tup = hashable_tup #if static we have already precomputed and cached the hashable circuit tuple.
             self._hash = precomp_hash #Same as previous comment. Only meant to be used in settings where we're explicitly checking for self._static.
-            self._str = stringrep
         else:
             self._hashable_tup = None
             self._hash = None
-            self._str = None # can be None (lazy generation)
         self._name = name  # can be None
         #self._times = None  # for FUTURE expansion
         self.auxinfo = {}  # for FUTURE expansion / user metadata
@@ -743,12 +831,12 @@ class Circuit(object):
     #pickle management functions
     def __getstate__(self):
         state_dict = self.__dict__
-        #if state_dict.get('_hash', None) is not None:
-        #    del state_dict['_hash'] #don't store the hash, recompute at unpickling time
         return state_dict
 
     def __setstate__(self, state_dict):
         for k, v in state_dict.items():
+            if k == '_str':
+                continue  # ignore legacy cached string so stale caches cannot resurrect
             self.__dict__[k] = v
         # Normalize legacy pickles that stored integer line_labels / occurrence_id
         if '_line_labels' in self.__dict__ and self.__dict__['_line_labels'] is not None:
@@ -827,7 +915,6 @@ class Circuit(object):
                 removed_not_idling = removed_line_labels - idling_line_labels
                 self.delete_lines(tuple(removed_not_idling))
         self._line_labels = coerced
-        self._str = None  # regenerate string rep (it may have updated)
 
     @property
     def name(self):
@@ -855,7 +942,6 @@ class Circuit(object):
             ("Cannot edit a read-only circuit!  "
              "Set editable=True when calling pygsti.baseobjs.Circuit to create editable circuit.")
         self._occurrence_id = _coerce_occurrence(value)
-        self._str = None  # regenerate string rep (it may have updated)
 
     @property
     def layertup(self) -> LayerTupLike:
@@ -935,20 +1021,14 @@ class Circuit(object):
     @property
     def str(self):
         """
-        The Python string representation of this Circuit.
+        The canonical Python string representation of this Circuit (generated on demand).
 
         Returns
         -------
         str
         """
-        if self._str is None:
-            generated_str = _op_seq_to_str(self._labels, self._line_labels, self._occurrence_id,
-                                           self._compilable_layer_indices_tup)  # lazy generation
-            if self._static:  # if we're read-only then cache the string one and for all,
-                self._str = generated_str  # otherwise keep generating it as needed (unless it's set by the user?)
-            return generated_str
-        else:
-            return self._str
+        return _op_seq_to_str(self._labels, self._line_labels, self._occurrence_id,
+                              self._compilable_layer_indices_tup)
 
     @property
     def layerstr(self):
@@ -962,54 +1042,13 @@ class Circuit(object):
 
     def _labels_lines_str(self):
         """ Split the string representation up into layer-labels & line-labels parts """
-        if '@' in self.str:
-            return self.str.split('@')
+        s = self.str
+        if '@' in s:
+            layer_part, _, rest = s.partition('@')
+            lines_part = rest.partition('@')[0]
+            return layer_part, lines_part
         else:
-            return self.str, None
-
-    @str.setter
-    def str(self, value):
-        """
-        The Python string representation of this Circuit.
-
-        Returns
-        -------
-        str
-        """
-        assert(not self._static), \
-            ("Cannot edit a read-only circuit!  "
-             "Set editable=True when calling pygsti.baseobjs.Circuit to create editable circuit.")
-        from pygsti.circuits.circuitparser import CircuitParser as _CircuitParser
-        cparser = _CircuitParser()
-        chk, chk_labels, chk_occurrence, chk_compilable_inds = cparser.parse(value)
-
-        if len(chk) != len(self._labels):
-            # zip below stops at the shorter sequence, so without this a truncated or
-            # extended string rep would pass the layer check vacuously (issue #761)
-            raise ValueError(("Cannot set .str to %s because it evaluates to"
-                              " %d layer(s) which is != this circuit's number of layers (%d).") %
-                             (value, len(chk), len(self._labels)))
-        if not all([my_layer in (chk_lbl, [chk_lbl]) for chk_lbl, my_layer in zip(chk, self._labels)]):
-            raise ValueError(("Cannot set .str to %s because it doesn't"
-                              " evaluate to %s (this circuit)") %
-                             (value, self.str))
-        if chk_labels is not None:
-            if tuple(self._line_labels) != chk_labels:
-                raise ValueError(("Cannot set .str to %s because line labels evaluate to"
-                                  " %s which is != this circuit's line labels (%s).") %
-                                 (value, chk_labels, str(self._line_labels)))
-        if chk_occurrence is not None:
-            if self._occurrence_id != chk_occurrence:
-                raise ValueError(("Cannot set .str to %s because occurrence evaluates to"
-                                  " %s which is != this circuit's occurrence (%s).") %
-                                 (value, str(chk_occurrence), str(self._occurrence_id)))
-        if chk_compilable_inds is not None:
-            if self._compilable_layer_indices_tup != chk_compilable_inds:
-                raise ValueError(("Cannot set .str to %s because compilable layer indices eval to"
-                                  " %s which is != this circuit's indices (%s).") %
-                                 (value, str(chk_compilable_inds), str(self._compilable_layer_indices_tup)))
-
-        self._str = value
+            return s, None
 
     def __hash__(self):
         if not self._static:
@@ -1124,18 +1163,6 @@ class Circuit(object):
         new_compilable_indices = self._compilable_layer_indices_tup \
             + tuple(i + len(self) for i in x._compilable_layer_indices_tup)
 
-        if self._str is None or x._str is None:
-            s = None
-        elif new_compilable_indices:
-            s = None
-        else:
-            mystr, _ = self._labels_lines_str()
-            xstr, _ = x._labels_lines_str()
-
-            if mystr != "{}":
-                s = (mystr + xstr) if xstr != "{}" else mystr
-            else: s = xstr
-
         if x_has_written_targeting_povm:
             new_line_labels = _coerce_line_labels(layertup_x[-1].sslbls)
         elif combined_labels == {(POVM_TARGET_DEFER,)}:
@@ -1146,11 +1173,8 @@ class Circuit(object):
             combined_labels_unpacked = {el for tup in combined_labels for el in tup}
             new_line_labels = tuple(sorted(combined_labels_unpacked, key=_line_label_sort_key))
 
-        if s is not None:
-            s += _op_seq_str_suffix(new_line_labels, occurrence_id=None)  # don't maintain occurrence_id
-
         return Circuit._fastinit(self.layertup + layertup_x, new_line_labels, editable=False, name='',
-                                 stringrep=s, occurrence=None,
+                                 stringrep=None, occurrence=None,
                                  compilable_layer_indices_tup=new_compilable_indices)
 
     def sandwich(self, x, y) -> Circuit:
@@ -1203,18 +1227,30 @@ class Circuit(object):
         """
         if expand == "default": expand = Circuit.default_expand_subcircuits
         assert((_compat.isint(ntimes) or _np.issubdtype(ntimes, int)) and ntimes >= 0)
-        mystr, mylines = self._labels_lines_str()
-        if ntimes > 1: s = "(%s)^%d" % (mystr, ntimes)
-        elif ntimes == 1: s = "(%s)" % mystr
-        else: s = "{}"
-        if mylines is not None:
-            s += "@" + mylines  # add line labels
+        if ntimes > 1:
+            for lbl in self.layertup:
+                comps = lbl.components if hasattr(lbl, 'components') else (lbl,)
+                for comp in comps:
+                    if isinstance(comp, _Label) and comp.IS_SIMPLE and isinstance(comp.name, str):
+                        if comp.name.startswith('rho') or comp.name.startswith('M'):
+                            raise ValueError(
+                                f"Cannot repeat a circuit containing prep or POVM layer {comp!r} with ntimes={ntimes}."
+                            )
         if ntimes >= 1 and expand is False:
             reppedCircuitLbl = self.to_label(nreps=ntimes)
-            return Circuit((reppedCircuitLbl,), self._line_labels, None, not self._static, s, check=False)
+            return Circuit((reppedCircuitLbl,), self._line_labels, None, not self._static,
+                           check=False, expand_subcircuits=False)
         else:
-            # just adds parens to string rep & copies
-            return Circuit(self.layertup * ntimes, self._line_labels, None, not self._static, s, check=False)
+            new_compilable = ()
+            if self._compilable_layer_indices_tup and ntimes > 0:
+                n = len(self)
+                new_compilable = tuple(
+                    i + k * n
+                    for k in range(ntimes)
+                    for i in self._compilable_layer_indices_tup
+                )
+            return Circuit(self.layertup * ntimes, self._line_labels, None, not self._static,
+                           check=False, compilable_layer_indices=new_compilable)
 
     def __mul__(self, x: int):
         return self.repeat(x)
@@ -1295,30 +1331,28 @@ class Circuit(object):
         if editable:
             if self._static:
                 #static and editable circuits have different conventions for _labels.
-                editable_labels =[[lbl] if lbl.IS_SIMPLE else list(lbl.components) for lbl in self._labels]
+                editable_labels = [[lbl] if lbl.IS_SIMPLE else list(lbl.components) for lbl in self._labels]
                 return ret._copy_init(editable_labels, self._line_labels, editable,
-                                      self._name, self._str, self._occurrence_id,
+                                      self._name, None, self._occurrence_id,
                                       self._compilable_layer_indices_tup, saved_aux=self.saved_auxinfo)
             else:
                 #copy the editable labels (avoiding shallow copy issues)
                 editable_labels = _copy_nested_label_lists(self._labels)
                 return ret._copy_init(editable_labels, self._line_labels, editable,
-                                      self._name, self._str, self._occurrence_id,
+                                      self._name, None, self._occurrence_id,
                                       self._compilable_layer_indices_tup, saved_aux=self.saved_auxinfo)
         else: #create static copy
             if self._static:
                 #if presently static leverage precomputed hashable_tup and hash.
-                #These values are only used by _copy_init if the circuit being
-                #created is static, and are ignored otherwise.
                 return ret._copy_init(self._labels, self._line_labels, editable,
-                                      self._name, self._str, self._occurrence_id,
+                                      self._name, None, self._occurrence_id,
                                       self._compilable_layer_indices_tup,
                                       self._hashable_tup, self._hash, saved_aux=self.saved_auxinfo)
             else:
                 static_labels = _sort_layer_labels(self._labels)
                 hashable_tup = self._tup_copy(static_labels)
                 return ret._copy_init(static_labels, self._line_labels,
-                                      editable, self._name, self._str, self._occurrence_id,
+                                      editable, self._name, None, self._occurrence_id,
                                       self._compilable_layer_indices_tup,
                                       hashable_tup, hash(hashable_tup), saved_aux=self.saved_auxinfo)
     
@@ -5304,7 +5338,7 @@ class Circuit(object):
 
         # Currently only using 'Iz' as valid intermediate measurement ('IM') label.
         # TODO: Expand to all intermediate measurements.
-        num_IMs = self.str.count('Iz')
+        num_IMs = sum(1 for i in range(depth) for g in self.layer_label(i).components if g.name == 'Iz')
         num_IMs_used = 0
         im_dict = {}
 
@@ -5479,7 +5513,10 @@ class Circuit(object):
 
         #Currently only using 'Iz' as valid intermediate measurement ('IM') label.
         #Todo:  Expand to all intermediate measurements.
-        num_IMs = self.str.count('I')
+        num_IMs = sum(
+            1 for i in range(self.num_layers) for g in self.layer_label(i).components
+            if isinstance(g.name, str) and g.name.startswith('I')
+        )
         num_IMs_used = 0
 
         # Init the openqasm string.
@@ -5687,15 +5724,12 @@ class Circuit(object):
         -------
         None
         """
-        if not self._static:
-            self._static = True
-            self._labels = _sort_layer_labels(self._labels)
+        if self._static:
+            return
+        self._static = True
+        self._labels = _sort_layer_labels(self._labels)
         self._hashable_tup = self.tup
         self._hash = hash(self._hashable_tup)
-        self._str = None
-        self._str = self.str
-        # ^ the accessor on the right-hand side sees that self._str
-        #   is None, and so returns a value computed from scratch.
         if 'lanes' in self.saved_auxinfo:
             self.saved_auxinfo['lanes'] = {}
         return
@@ -5753,7 +5787,6 @@ class CompressedCircuit(object):
             raise ValueError("CompressedCircuits can only be created from existing Circuit objects")
         self._tup = CompressedCircuit.compress_op_label_tuple(
             circuit.layertup, min_len_to_compress, max_period_to_look_for)
-        self._str = circuit.str
         self._line_labels = circuit._line_labels
         self._occurrence_id = circuit.occurrence
 
@@ -5764,13 +5797,13 @@ class CompressedCircuit(object):
         for k, v in state_dict.items():
             if k == 'tup':
                 self._tup = state_dict['tup']  # backwards compatibility
-            elif k == 'str':
-                self._str = state_dict['str']  # backwards compatibility
+            elif k in ('str', '_str'):
+                continue  # ignore legacy cached string so stale caches cannot resurrect
             else:
                 if k == "line_labels": k = "_line_labels"  # add underscore
                 self.__dict__[k] = v
         if '_line_labels' not in state_dict and "line_labels" not in state_dict:
-            self._line_labels = ('*',)
+            self._line_labels = (POVM_TARGET_DEFER,)
 
     def expand(self) -> Circuit:
         """
@@ -5782,7 +5815,7 @@ class CompressedCircuit(object):
         """
         tup = CompressedCircuit.expand_op_label_tuple(self._tup)
         occurrence = self._occurrence_id if hasattr(self, '_occurrence_id') else None  # backward compatibility
-        return Circuit(tup, self._line_labels, editable=False, stringrep=self._str,
+        return Circuit(tup, self._line_labels, editable=False, stringrep=None,
                        check=False, occurrence=occurrence)
 
     @staticmethod

@@ -207,7 +207,7 @@ class CircuitIdentityContractTester(BaseCase):
         self.assertEqual(len(c_tuple), 0)
         self.assertEqual(c_str, c_list)
         self.assertEqual(c_list, c_tuple)
-        self.assertEqual(c_str.str, '{}')
+        self.assertEqual(c_str.str, '{}@(*)')
         self.assertEqual(c_str.tup, ())
 
     def test_empty_circuit_with_line_labels_keeps_suffix(self):
@@ -219,7 +219,7 @@ class CircuitIdentityContractTester(BaseCase):
     def test_idle_layer_is_not_empty_circuit(self):
         c_idle = Circuit([Label(())])  # one explicit idle (empty) layer
         self.assertEqual(len(c_idle), 1)
-        self.assertEqual(c_idle.str, '[]')
+        self.assertEqual(c_idle.str, '[]@(*)')
         self.assertEqual(c_idle.tup, (Label(()),))
         self.assertNotEqual(c_idle, Circuit([]))
         self.assertEqual(Circuit('[]'), c_idle)  # '[]' parses to one empty layer

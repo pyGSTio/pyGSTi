@@ -152,23 +152,21 @@ class CircuitTester(BaseCase):
         self.assertEqual(['Gi' in layer for layer in c], [False, True])
 
     def test_circuit_str_is_updated(self):
-        #Test that .str is updated
+        #Test that .str is generated canonically on demand without a _str cache
         c = circuit.Circuit(None, stringrep="GxGx(GyGiGi)^2", editable=True)
-        self.assertTrue(c._str is None)
-        self.assertEqual(c.str, "GxGxGyGiGiGyGiGi")
+        self.assertFalse(hasattr(c, '_str'))
+        self.assertEqual(c.str, "GxGxGyGiGiGyGiGi@(*)")
 
         c.delete_layers(slice(1, 4))
-        self.assertTrue(c._str is None)
-        self.assertEqual(c.str, "GxGiGyGiGi")
+        self.assertEqual(c.str, "GxGiGyGiGi@(*)")
         c.done_editing()
-        self.assertEqual(c.str, "GxGiGyGiGi")
+        self.assertEqual(c.str, "GxGiGyGiGi@(*)")
 
         c = circuit.Circuit('Gi')
         c = c.copy(editable=True)
-        self.assertEqual(c.str, "Gi")
+        self.assertEqual(c.str, "Gi@(*)")
         c.replace_gatename_inplace('Gi', 'Gx')
-        self.assertTrue(c._str is None)
-        self.assertEqual(c.str, "Gx")
+        self.assertEqual(c.str, "Gx@(*)")
 
     def test_circuit_exponentiation(self):
         circuit.Circuit.default_expand_subcircuits = False
@@ -641,7 +639,7 @@ class CircuitMethodTester(BaseCase):
 
         c_no_labels = circuit.Circuit('Gx')
         self.assertEqual(c_no_labels.layerstr, 'Gx')
-        self.assertEqual(c_no_labels.linesstr, None)
+        self.assertEqual(c_no_labels.linesstr, '(*)')
 
 
     def test_compress_depth(self):
@@ -1952,35 +1950,14 @@ class CircuitBugfixRegressionTester(BaseCase):
     # are the near-misses: same length but different content, and right content but
     # wrong length in either direction.
 
-    def test_str_setter_rejects_same_length_mismatch(self):
-        c = circuit.Circuit("GxGy@(0)", editable=True)
-        with self.assertRaisesRegex(ValueError, r"doesn't evaluate to GxGy@\(0\)"):
-            c.str = "GxGz@(0)"
-
-    def test_str_setter_rejects_truncated_string(self):
-        # #761: zip stopped at the shorter sequence, so this was silently accepted
-        # and the circuit then reported .str == 'Gx@(0)' while len(c) == 2
-        c = circuit.Circuit("GxGy@(0)", editable=True)
-        with self.assertRaisesRegex(ValueError, r"evaluates to 1 layer\(s\).*number of layers \(2\)"):
-            c.str = "Gx@(0)"
-        self.assertEqual(c.str, "GxGy@(0)")
-
-    def test_str_setter_rejects_extended_string(self):
-        # #761, the other direction: zip also stopped at self._labels
-        c = circuit.Circuit("GxGy@(0)", editable=True)
-        with self.assertRaisesRegex(ValueError, r"evaluates to 3 layer\(s\).*number of layers \(2\)"):
-            c.str = "GxGyGz@(0)"
-        self.assertEqual(c.str, "GxGy@(0)")
-
-    def test_str_setter_accepts_exact_match(self):
-        c = circuit.Circuit("GxGy@(0)", editable=True)
-        c.str = "GxGy@(0)"
-        self.assertEqual(c.str, "GxGy@(0)")
-
-    def test_str_setter_refuses_static_circuit(self):
-        c = circuit.Circuit("GxGy@(0)")
-        with self.assertRaisesRegex(AssertionError, "Cannot edit a read-only circuit"):
-            c.str = "GxGy@(0)"
+    def test_str_is_read_only(self):
+        # Cached _str was dropped; .str is always generated canonically and has no setter.
+        c_edit = circuit.Circuit("GxGy@(0)", editable=True)
+        with self.assertRaises(AttributeError):
+            c_edit.str = "GxGy@(0)"
+        c_static = circuit.Circuit("GxGy@(0)")
+        with self.assertRaises(AttributeError):
+            c_static.str = "GxGy@(0)"
 
 
 class CircuitDepthVsNumLayersTester(BaseCase):
@@ -1993,11 +1970,8 @@ class CircuitDepthVsNumLayersTester(BaseCase):
 
     @staticmethod
     def _boxed_circuit():
-        # a box survives into the static form only via the editable path; constructing
-        # `Circuit([cl], ...)` directly flattens it (default_expand_subcircuits is True)
         sub = circuit.Circuit([Label('Gcnot', (0, 1))] * 5, line_labels=(0, 1))
-        c = circuit.Circuit([sub.to_label(nreps=3)], line_labels=(0, 1), editable=True)
-        c.done_editing()
+        c = circuit.Circuit([sub.to_label(nreps=3)], line_labels=(0, 1), expand_subcircuits=False)
         return c
 
     def test_depth_and_num_layers_differ_for_a_retained_box(self):

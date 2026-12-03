@@ -121,7 +121,7 @@ def _transpile_batch(
             pygsti_openqasm_circ = circ.convert_to_openqasm(**qasm_convert_kwargs)
             qiskit_qc = _qiskit.QuantumCircuit.from_qasm_str(pygsti_openqasm_circ)
 
-            num_IMs = circ.str.count('Iz')
+            num_IMs = sum(1 for i in range(circ.num_layers) for g in circ.layer_label(i).components if g.name == 'Iz')
             if num_IMs > 0:
                 im_dict = {i: '?' for i in range(num_IMs)}
             else:
