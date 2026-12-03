@@ -210,10 +210,10 @@ print(ecircuit1)
 ecircuit1.delete_layers([2,3])
 print(ecircuit1)
 
-ecircuit1.insert_idling_lines(2, ['N1','N2'])
+ecircuit1.insert_idling_lines(2, ['Q4','Q5'])
 print(ecircuit1)
 
-ecircuit1.delete_lines(['N1','N2'])
+ecircuit1.delete_lines(['Q4','Q5'])
 print(ecircuit1)
 ```
 

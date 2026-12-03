@@ -542,8 +542,7 @@ class ErrorGeneratorPropagator:
 #        #Next we take the input circuit and construct a list of dictionaries, each corresponding
 #        #to the error generators for a particular gate layer.
 #        #TODO: Add proper inferencing for number of qubits:
-#        from pygsti.circuits.circuitparser.constants import POVM_TARGET_DEFER
-        assert circuit.line_labels is not None and circuit.line_labels != (POVM_TARGET_DEFER,)
+#        assert circuit.line_labels is not None and circuit.line_labels != ('*',)
 #        errorgen_layers = self.construct_errorgen_layers(circuit, len(circuit.line_labels), include_spam, 
 #                                                         include_circuit_time=True, fixed_rate=1)
 #        #propagate the errorgen_layers through the propagation_layers to get a list

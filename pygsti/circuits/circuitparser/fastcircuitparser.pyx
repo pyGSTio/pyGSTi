@@ -171,9 +171,8 @@ cdef get_next_lbls(unicode s, INT start, INT end, bool create_subcircuits, bool 
         i = start+1
         lbls_list = []
         while i < end and s[i] != u"]":
-            #lbls,i,segment = get_next_simple_lbl(s,i,end, integerize_sslbls, segment)  #ONLY SIMPLE LABELS in [] (no parens)
-            lbls,i,segment,_ = get_next_lbls(s,i,end, create_subcircuits, integerize_sslbls, segment,
-                                           interlayer_marker)  # but don't actually look for marker
+            lbls,i,segment,_ = get_next_lbls(s,i,end, True, integerize_sslbls, segment,
+                                           interlayer_marker)  # keep nested (...) as CircuitLabel inside [...]
             lbls_list.extend(lbls)
         if i == end: raise ValueError("mismatched parenthesis")
         i += 1

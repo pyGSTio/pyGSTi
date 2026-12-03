@@ -214,8 +214,8 @@ def _get_next_lbls(s, start, end, create_subcircuits, integerize_sslbls, segment
         i = start + 1
         lbls_list = []
         while i < end and s[i] != "]":
-            lbls, i, segment, _ = _get_next_lbls(s, i, end, create_subcircuits, integerize_sslbls, segment,
-                                                 interlayer_marker)  # but don't actually look for marker
+            lbls, i, segment, _ = _get_next_lbls(s, i, end, True, integerize_sslbls, segment,
+                                                 interlayer_marker)  # keep nested (...) as CircuitLabel inside [...]
             lbls_list.extend(lbls)
         if i == end: raise ValueError("mismatched parenthesis")
         i += 1
