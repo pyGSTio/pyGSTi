@@ -2169,12 +2169,20 @@ class OpModel(Model):
         Label or None
         """
         from pygsti.circuits.circuitparser.constants import POVM_TARGET_DEFER
-        matched_sslbls = self._match_sslbls_to_state_space(sslbls)
-        if len(self._primitive_povm_label_dict) == 1 and \
-           (matched_sslbls is None or matched_sslbls == (POVM_TARGET_DEFER,) or self._sslbls_within_single_block(matched_sslbls)):
-            return next(iter(self._primitive_povm_label_dict.keys()))
-        else:
+        if len(self._primitive_povm_label_dict) != 1:
             return None
+        povm_lbl = next(iter(self._primitive_povm_label_dict.keys()))
+        matched_sslbls = self._match_sslbls_to_state_space(sslbls)
+        if matched_sslbls is None or matched_sslbls == (POVM_TARGET_DEFER,):
+            return povm_lbl
+        if not self._sslbls_within_single_block(matched_sslbls):
+            return None
+        block_labels = self.state_space.tensor_product_block_labels(0)
+        if matched_sslbls == block_labels:
+            return povm_lbl
+        if len(matched_sslbls) == len(block_labels) and set(matched_sslbls) == set(block_labels):
+            return _Label(povm_lbl.name, matched_sslbls)
+        return povm_lbl
 
     def _sslbls_within_single_block(self, sslbls):
         """

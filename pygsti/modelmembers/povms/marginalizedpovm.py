@@ -69,9 +69,28 @@ class MarginalizedPOVM(_POVM):
             all_sslbls = all_sslbls.sole_tensor_product_block_labels
 
         #now all_sslbls is a tuple of labels, like sslbls_after_marginalizing
-        self.sslbls_to_marginalize = all_sslbls
-        self.sslbls_after_marginalizing = sslbls_after_marginalizing
-        self.indices_to_keep = tuple([list(all_sslbls).index(l) for l in sslbls_after_marginalizing])
+        all_sslbls_list = list(all_sslbls)
+        str_to_idx = {str(q): idx for idx, q in enumerate(all_sslbls_list)}
+        indices = []
+        matched_after = []
+        for l in sslbls_after_marginalizing:
+            if l in all_sslbls_list:
+                idx = all_sslbls_list.index(l)
+            elif str(l) in str_to_idx:
+                idx = str_to_idx[str(l)]
+            else:
+                raise ValueError(
+                    f"Target state-space label {l!r} is not in the parent POVM's state space {tuple(all_sslbls_list)}."
+                )
+            indices.append(idx)
+            matched_after.append(all_sslbls_list[idx])
+        if len(set(indices)) != len(indices):
+            raise ValueError(
+                f"Duplicate state-space labels in marginalized target {tuple(sslbls_after_marginalizing)!r}."
+            )
+        self.sslbls_to_marginalize = tuple(all_sslbls_list)
+        self.sslbls_after_marginalizing = tuple(matched_after)
+        self.indices_to_keep = tuple(indices)
 
         #Note: we could add special, more efficient, logic when self.povm_to_marginalize is a ComputationalBasisPOVM
         elements_to_sum = {}
@@ -113,7 +132,7 @@ class MarginalizedPOVM(_POVM):
 
     @classmethod
     def _from_memoized_dict(cls, mm_dict, serial_memo):
-        return cls(serial_memo[mm_dict['submembrers'][0]], mm_dict['statespace_labels_to_marginalize'],
+        return cls(serial_memo[mm_dict['submembers'][0]], mm_dict['statespace_labels_to_marginalize'],
                    mm_dict['statespace_labels_after_marginalizing'])
 
     def _is_similar(self, other, rtol, atol):
@@ -183,19 +202,25 @@ class MarginalizedPOVM(_POVM):
                 return ret  # ensure we return an effect for our parent!
 
         if key in self:  # calls __contains__ to efficiently check for membership
-            #create effect vector now that it's been requested (lazy creation)
-            #FUTURE: maybe have a "SumPOVMEffect" that can add spamvecs to preserve parameterization and avoid dense reps
-            effect_vec = None  # Note: currently all marginalized POVMs are *static*, since
-            # we don't have a good general way to add parameterized effect vectors.
+            parent_keys = self._elements_to_sum[key]
+            if len(parent_keys) == 1:
+                # Relabel-only permutation: hand back the parent's own (parameterized) effect object
+                # directly so parameters, gpindices, and derivatives carry through unchanged.
+                effect = self.povm_to_marginalize[parent_keys[0]]
+                _collections.OrderedDict.__setitem__(self, key, effect)
+                return effect
 
-            for k in self._elements_to_sum[key]:
+            #create effect vector now that it's been requested (lazy creation)
+            effect_vec = None
+            for k in parent_keys:
                 e = self.povm_to_marginalize[k]
                 if effect_vec is None:
                     effect_vec = e.to_dense()
                 else:
                     effect_vec += e.to_dense()
             rep = e.effect_vec._rep if isinstance(e, _ComposedPOVMEffect) else e._rep
-            effect = _StaticPOVMEffect(effect_vec, rep.basis, self._evotype)
+            basis = getattr(e, '_basis', getattr(rep, 'basis', None))
+            effect = _StaticPOVMEffect(effect_vec, basis, self._evotype)
             assert(effect.allocate_gpindices(0, self.parent) == 0)  # functional! (do not remove)
             _collections.OrderedDict.__setitem__(self, key, effect)
             return effect
