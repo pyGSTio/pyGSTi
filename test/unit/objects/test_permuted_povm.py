@@ -130,3 +130,63 @@ class RelabelOnlyPermutedPOVMTester(BaseCase):
                 for k in p_lnm:
                     self.assertAlmostEqual(p_lnm[k], p_exp[k], places=12)
                     self.assertAlmostEqual(p_cnm[k], p_exp[k], places=12)
+
+    def test_subset_marginalization_preserves_parameters_and_dprobs(self):
+        pspec = QubitProcessorSpec(2, ['Gxpi2', 'Gypi2'], geometry='line', qubit_labels=(0, 1))
+        models = [
+            ("LocalNoiseModel-map", create_crosstalk_free_model(
+                pspec, ideal_spam_type='computational',
+                depolarization_strengths={'Gxpi2': 0.01, 'povm': 0.02},
+                depolarization_parameterization='depolarize',
+            )),
+            ("CloudNoiseModel-map", create_cloud_crosstalk_model(
+                pspec, depolarization_strengths={'povm': 0.02},
+                depolarization_parameterization='depolarize',
+            )),
+        ]
+        for sim in ('matrix', 'map'):
+            for spam_type in ('full TP', 'CPTPLND'):
+                exp = create_explicit_model(pspec, ideal_gate_type='full TP', ideal_spam_type=spam_type)
+                exp.sim = sim
+                models.append((f"Explicit-{spam_type}-{sim}", exp))
+
+        # Also test a TensorProductPOVM directly (exercises SumPOVMEffect over TensorProductPOVMEffect)
+        from pygsti.modelmembers.povms import TensorProductPOVM, TPPOVM
+        tp_povm = TensorProductPOVM([TPPOVM({'0': [1, 0, 0, 1], '1': [1, 0, 0, -1]}, evotype='densitymx'),
+                                     TPPOVM({'0': [1, 0, 0, 1], '1': [1, 0, 0, -1]}, evotype='densitymx')])
+        exp_tp = create_explicit_model(pspec, ideal_gate_type='full TP', ideal_spam_type='full TP')
+        exp_tp.povms['Mdefault'] = tp_povm
+        exp_tp.sim = 'map'
+        models.append(("Explicit-TensorProductPOVM-map", exp_tp))
+
+        c_sub0 = Circuit([('Gxpi2', 0), ('Gxpi2', 0)], line_labels=(0,))
+
+        for tag, mdl in models:
+            with self.subTest(model=tag):
+                _ = mdl.num_params  # ensure gpindices are cleanly allocated
+                povm = mdl.povms['Mdefault'] if hasattr(mdl, 'povms') else mdl.povm_blks['layers']['Mdefault']
+                idx = povm.gpindices_as_array()
+                self.assertGreater(len(idx), 0)
+
+                # Perturb POVM parameters and check subset probs match summed full probs
+                v = mdl.to_vector().copy()
+                v[idx] += 0.03 * np.random.default_rng(7).standard_normal(len(idx))
+                mdl.from_vector(v)
+
+                c_full_q0 = Circuit([('Gxpi2', 0), ('Gxpi2', 0)], line_labels=(0, 1))
+                p_full = mdl.probabilities(c_full_q0)
+                p_sub0 = mdl.probabilities(c_sub0)
+                self.assertAlmostEqual(p_sub0[('0',)], p_full[('00',)] + p_full[('01',)], places=12)
+                self.assertAlmostEqual(p_sub0[('1',)], p_full[('10',)] + p_full[('11',)], places=12)
+
+                # Check subset derivatives match summed full derivatives AND are nonzero wrt POVM params
+                d_full = mdl.sim.dprobs(c_full_q0)
+                d_sub0 = mdl.sim.dprobs(c_sub0)
+                np.testing.assert_allclose(d_sub0[('0',)], d_full[('00',)] + d_full[('01',)], atol=1e-5, rtol=1e-4)
+                np.testing.assert_allclose(d_sub0[('1',)], d_full[('10',)] + d_full[('11',)], atol=1e-5, rtol=1e-4)
+                povm_grad_norm = np.linalg.norm([d_sub0[k][idx] for k in d_sub0])
+                self.assertGreater(povm_grad_norm, 1e-4)
+
+                # Probe 4: circuit_parameter_dependence reports POVM params consistent with nonzero dprobs
+                dep = set(mdl.circuit_parameter_dependence([c_sub0])[c_sub0])
+                self.assertTrue(len(dep & set(idx.tolist())) > 0)
