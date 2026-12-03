@@ -309,9 +309,10 @@ class ImplicitOpModel(_mdl.OpModel):
         if len(self.primitive_povm_labels) == 1:
             povm_name = next(iter(self.primitive_povm_labels)).name
             matched_sslbls = self._match_sslbls_to_state_space(sslbls)
-            if (self.state_space.num_tensor_product_blocks == 1
-                and (self.state_space.tensor_product_block_labels(0) == matched_sslbls
-                     or matched_sslbls == (POVM_TARGET_DEFER,))):
+            if (matched_sslbls is None
+                or matched_sslbls == (POVM_TARGET_DEFER,)
+                or (self.state_space.num_tensor_product_blocks == 1
+                    and self.state_space.tensor_product_block_labels(0) == matched_sslbls)):
                 return _Label(povm_name)  # because sslbls == all of model's sslbls
             elif self.state_space.num_tensor_product_blocks == 1 and not self._sslbls_within_single_block(matched_sslbls):
                 return None
