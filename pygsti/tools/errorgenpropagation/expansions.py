@@ -27,7 +27,11 @@ from typing import Literal, Optional, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     import multiprocessing.pool as _mppool
 
-from pygsti.errorgenpropagation.localstimerrorgen import LocalStimErrorgenLabel as _LSE, bel_product_str as _bel_product_str
+from pygsti.errorgenpropagation.localstimerrorgen import LocalStimErrorgenLabel as _LSE
+try:
+    from pygsti.tools.errorgenpropagation.fasterrgencalc import fast_bel_product_str as _bel_product_str
+except ImportError:
+    from pygsti.errorgenpropagation.localstimerrorgen import bel_product_str as _bel_product_str
 from pygsti.tools.mptools import (
     determine_num_workers as _determine_num_workers,
     SharedWorkerPool as _SharedWorkerPool,

@@ -406,7 +406,7 @@ class ErrgenAlgebraTester(BaseCase):
                 MP = P.to_unitary_matrix(endian='big')
                 for w in phases:
                     for c in (0.7, -0.3j):
-                        for emitter, expected in [(_eprop._H, c * ext_H(w * MP, I)), (_eprop._S, c * ext_S(w * MP, I))]:
+                        for emitter, expected in [(_eprop.algebra._H, c * ext_H(w * MP, I)), (_eprop.algebra._S, c * ext_S(w * MP, I))]:
                             terms = []
                             emitter(terms, (w, P), c, identity_str)
                             # the pre-rendered-string form must give the identical result.
@@ -421,18 +421,18 @@ class ErrgenAlgebraTester(BaseCase):
                             self.assertLessEqual(len(terms), 1)
                         # a None index (vanishing commutator / anticommutator) is a zero term.
                         terms = []
-                        _eprop._H(terms, None, c, identity_str)
-                        _eprop._S(terms, None, c, identity_str)
-                        _eprop._C(terms, None, (w, P), c, identity_str)
-                        _eprop._A(terms, (w, P), None, c, identity_str)
+                        _eprop.algebra._H(terms, None, c, identity_str)
+                        _eprop.algebra._S(terms, None, c, identity_str)
+                        _eprop.algebra._C(terms, None, (w, P), c, identity_str)
+                        _eprop.algebra._A(terms, (w, P), None, c, identity_str)
                         self.assertEqual(terms, [])
 
             for P, Q in product(paulis, repeat=2):
                 MP, MQ = P.to_unitary_matrix(endian='big'), Q.to_unitary_matrix(endian='big')
                 for w, v in product(phases, repeat=2):
                     c = 0.7 - 0.3j
-                    for emitter, expected in [(_eprop._C, c * ext_C(w * MP, v * MQ, I)),
-                                              (_eprop._A, c * ext_A(w * MP, v * MQ, I))]:
+                    for emitter, expected in [(_eprop.algebra._C, c * ext_C(w * MP, v * MQ, I)),
+                                              (_eprop.algebra._A, c * ext_A(w * MP, v * MQ, I))]:
                         terms = []
                         emitter(terms, (w, P), (v, Q), c, identity_str)
                         terms_pre = []

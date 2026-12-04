@@ -71,13 +71,9 @@ def _slow_bel_product_str(bel_str_1: str, bel_str_2: str) -> str:
             ).to_bytes(n, 'big').translate(_BEL_PRODUCT_TABLE).decode()
 
 
-# Use the cython implementation when the extensions are built (one table lookup per character
-# on the strings' ASCII buffers, ~0.04-0.09 us per product at 2-100 qubits versus 0.3-0.5 us for
-# the pure-python version); fall back to the latter otherwise.
-try:
-    from pygsti.tools.errorgenpropagation.fasterrgencalc import fast_bel_product_str as bel_product_str
-except ImportError:
-    bel_product_str = _slow_bel_product_str
+# The cython implementation is bound at the bottom of this module, once `LocalStimErrorgenLabel`
+# is defined, to avoid an import cycle with `fasterrgencalc`. Until then, use the pure-python version.
+bel_product_str = _slow_bel_product_str
 
 
 def bel_less_than(pauli1: stim.PauliString, pauli2: stim.PauliString) -> bool:
@@ -602,12 +598,16 @@ class LocalStimErrorgenLabel(_ElementaryErrorgenLabel):
         """
         return _LEEL(self.errorgen_type, self._hashable_basis_element_labels)
 
-# Use the cython implementation of the mask construction when the extensions are built
-# (2-8x faster than the pure-python version); fall back to the latter otherwise.
+# Use the cython implementations when the extensions are built (the bel product is one table
+# lookup per character, and the support mask is 2-8x faster than the pure-python version); fall
+# back to pure python otherwise.
 try:
-    from pygsti.tools.errorgenpropagation.fasterrgencalc import fast_support_mask as support_mask_from_strings
+    from pygsti.tools.errorgenpropagation.fasterrgencalc import (
+        fast_bel_product_str as bel_product_str,
+        fast_support_mask as support_mask_from_strings,
+    )
 except ImportError as err:
     if 'most likely due to a circular import' in str(err):
         raise
+    bel_product_str = _slow_bel_product_str
     support_mask_from_strings = _slow_support_mask
-    

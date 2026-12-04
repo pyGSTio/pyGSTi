@@ -28,7 +28,11 @@ except ImportError:
 
 import numpy as _np
 from pygsti.baseobjs.errorgenlabel import GlobalElementaryErrorgenLabel as _GEEL, LocalElementaryErrorgenLabel as _LEEL
-from pygsti.errorgenpropagation.localstimerrorgen import LocalStimErrorgenLabel as _LSE, bel_str as _bel_str, bel_product_str as _bel_product_str
+from pygsti.errorgenpropagation.localstimerrorgen import LocalStimErrorgenLabel as _LSE, bel_str as _bel_str
+try:
+    from pygsti.tools.errorgenpropagation.fasterrgencalc import fast_bel_product_str as _bel_product_str
+except ImportError:
+    from pygsti.errorgenpropagation.localstimerrorgen import bel_product_str as _bel_product_str
 from pygsti.tools.errorgenpropagation.errgentypes import _ErrorgenTerms, _SignedPauli, _PairHandler
 from typing import Optional, Union, Callable
 

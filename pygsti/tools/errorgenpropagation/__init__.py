@@ -15,9 +15,6 @@ Pauli expectation values. The public API is re-exported from the following submo
 - `numerical`: dense-matrix numerical reference implementations used for validation.
 - `polynomials`: symbolic polynomial error generator propagation routines.
 - `fasterrgencalc`: optional Cython accelerations (`None` if the extension is unavailable).
-
-Underscore-prefixed helpers and shared mutable dictionaries are also re-exported explicitly
-so that internal callers and tests can reach them through this package.
 """
 #***************************************************************************************************
 # Copyright 2025 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
@@ -28,6 +25,11 @@ so that internal callers and tests can reach them through this package.
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE file in the root pyGSTi directory.
 #***************************************************************************************************
 
+try:
+    from . import fasterrgencalc
+except ImportError:
+    fasterrgencalc = None
+
 from . import errgentypes
 from . import algebra
 from . import parallelutils
@@ -36,11 +38,6 @@ from . import expansions
 from . import corrections
 from . import numerical
 from . import polynomials
-
-try:
-    from . import fasterrgencalc
-except ImportError:
-    fasterrgencalc = None
 
 # Public API.
 from .errgentypes import *
@@ -66,7 +63,7 @@ __all__ = [
     # parallelutils
     'EGPROP_PREWARM_PACKAGES', 'DEFAULT_PARALLEL_THRESHOLDS', 'configure_errorgen_propagation_parallelization',
     'optimize_errorgen_propagation_parallelization', 'measure_lse_entry_size', 'estimate_magnus_peak_memory',
-    'estimate_taylor_peak_memory', 'estimate_bulk_alpha_peak_memory',
+    'estimate_taylor_peak_memory', 'estimate_bulk_alpha_peak_memory', 'estimate_propagation_peak_memory',
     # sensitivities
     'random_support', 'in_stabilizer_support', 'compute_phase_reference', 'PAULI_PHASES_0', 'PAULI_PHASES_1',
     'PAULI_PHASES_0_DUAL', 'PAULI_PHASES_1_DUAL', 'PAULI_FLIPS', 'slow_pauli_phase_update',

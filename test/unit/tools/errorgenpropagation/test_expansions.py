@@ -97,7 +97,7 @@ class ErrgenExpansionsTester(BaseCase):
         layer_1 = {lbl: r for lbl, r in zip(stim_lbls, rng.normal(size=len(stim_lbls)))}
         layer_2 = {lbl: r for lbl, r in zip(stim_lbls, rng.normal(size=len(stim_lbls)))}
         accumulated = {}
-        _eprop._accumulate_layer_pairwise_commutators(accumulated, layer_1, layer_2, 'III', addl_weight=0.5)
+        _eprop.expansions._accumulate_layer_pairwise_commutators(accumulated, layer_1, layer_2, 'III', addl_weight=0.5)
         expected = {}
         for lbl1, r1 in layer_1.items():
             for lbl2, r2 in layer_2.items():
@@ -118,11 +118,11 @@ class ErrgenExpansionsTester(BaseCase):
             for errorgen_dict in dicts:
                 self.assertTrue({lbl.errorgen_type for lbl in errorgen_dict} == set('HSCA'))
                 dense = _eprop.errorgen_layer_to_matrix(errorgen_dict, num_qubits, matrix_dict)
-                square = _eprop._commuting_product(errorgen_dict, errorgen_dict, identity)
+                square = _eprop.expansions._commuting_product(errorgen_dict, errorgen_dict, identity)
                 self.assertLess(np.linalg.norm(_eprop.errorgen_layer_to_matrix(square, num_qubits, matrix_dict) - dense @ dense), 1e-12)
-                cube = _eprop._commuting_product(errorgen_dict, square, identity)
+                cube = _eprop.expansions._commuting_product(errorgen_dict, square, identity)
                 self.assertLess(np.linalg.norm(_eprop.errorgen_layer_to_matrix(cube, num_qubits, matrix_dict) - dense @ dense @ dense), 1e-12)
-                cube_reversed = _eprop._commuting_product(square, errorgen_dict, identity)
+                cube_reversed = _eprop.expansions._commuting_product(square, errorgen_dict, identity)
                 self.assertEqual(set(cube), set(cube_reversed))
                 for lbl in cube:
                     self.assertAlmostEqual(cube[lbl], cube_reversed[lbl], places=14)
@@ -255,7 +255,7 @@ class ErrgenExpansionsTester(BaseCase):
         # so an empty (or small) state-prep layer disabled parallelism for the whole expansion.
         layers = [{}] + list(self.propagated_errorgen_layers)
         expected_avg = sum(len(l) for l in layers) // len(layers)
-        with mock.patch.object(_eprop.parallelutils, '_should_parallelize_magnus', return_value=False) as decision:
+        with mock.patch.object(_eprop.expansions, '_should_parallelize_magnus', return_value=False) as decision:
             _eprop.magnus_expansion(layers, magnus_order=2, num_workers=2)
         self.assertEqual(decision.call_args.args[1], expected_avg)
 
@@ -309,7 +309,7 @@ class ErrgenExpansionsTester(BaseCase):
 
         def commutator(layer_1, layer_2, weight=1.0):
             out = {}
-            _eprop._accumulate_layer_pairwise_commutators(out, layer_1, layer_2, identity, addl_weight=weight, truncation_threshold=0)
+            _eprop.expansions._accumulate_layer_pairwise_commutators(out, layer_1, layer_2, identity, addl_weight=weight, truncation_threshold=0)
             return out
 
         def add(target, source, scale=1.0):
@@ -372,9 +372,9 @@ class ErrgenExpansionsTester(BaseCase):
         self.assertEqual(res_m2, {})
         res_m3 = _eprop.magnus_expansion([{}, {}], magnus_order=3)
         self.assertEqual(res_m3, {})
-        res_s2 = _eprop._second_order_magnus_term([{}, {}], identity=None)
+        res_s2 = _eprop.expansions._second_order_magnus_term([{}, {}], identity=None)
         self.assertEqual(res_s2, {})
-        res_s3_2, res_s3_3 = _eprop._second_and_third_order_magnus_terms([{}, {}], identity=None)
+        res_s3_2, res_s3_3 = _eprop.expansions._second_and_third_order_magnus_terms([{}, {}], identity=None)
         self.assertEqual(res_s3_2, {})
         self.assertEqual(res_s3_3, {})
 
@@ -387,7 +387,7 @@ class ErrgenExpansionsTester(BaseCase):
             taylor = _eprop.error_generator_taylor_expansion(rates, order=4, truncation_threshold=thr)
             power = rates
             for k in range(2, 5):
-                power = _eprop._raw_commuting_product(rates, power, 'IIII')  # untruncated powers
+                power = _eprop.expansions._raw_commuting_product(rates, power, 'IIII')  # untruncated powers
                 reference = {lbl: rate / factorial(k) for lbl, rate in power.items() if abs(rate) / factorial(k) > thr}
                 got = taylor[k - 1]
                 for lbl in set(reference) | set(got):

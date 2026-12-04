@@ -45,15 +45,18 @@ class ErrorGenPropagationLayoutTester(BaseCase):
 
     def test_shared_mutable_state_identity(self):
         self.assertIs(
-            _eprop._MANUAL_PARALLEL_OVERRIDES,
+            _eprop.parallelutils._MANUAL_PARALLEL_OVERRIDES,
             _eprop_par._MANUAL_PARALLEL_OVERRIDES,
-            "_MANUAL_PARALLEL_OVERRIDES is not identical across package and parallelutils",
+            "_MANUAL_PARALLEL_OVERRIDES is not identical across parallelutils and its package path",
         )
         self.assertIs(
-            _eprop._ACTIVE_PARALLEL_THRESHOLDS,
+            _eprop.parallelutils._ACTIVE_PARALLEL_THRESHOLDS,
             _eprop_par._ACTIVE_PARALLEL_THRESHOLDS,
-            "_ACTIVE_PARALLEL_THRESHOLDS is not identical across package and parallelutils",
+            "_ACTIVE_PARALLEL_THRESHOLDS is not identical across parallelutils and its package path",
         )
+        # Private helpers and shared state are reached through their defining submodules, not re-exported.
+        for name in ('_MANUAL_PARALLEL_OVERRIDES', '_ACTIVE_PARALLEL_THRESHOLDS', '_accumulate_layer_pairwise_commutators'):
+            self.assertFalse(hasattr(_eprop, name), f"{name} should not be re-exported on the package namespace")
 
     def test_acyclic_runtime_import_numerical(self):
         import pygsti.tools.errorgenpropagation.numerical as num_mod
