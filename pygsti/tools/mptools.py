@@ -958,25 +958,30 @@ def warn_if_insufficient_memory(
     estimated_bytes: int,
     available_bytes: Optional[int] = None,
     task_name: str = "",
+    warn_if_failed: bool = False,
 ) -> None:
     """
     Compare estimated peak memory against available system RAM.
-    Issues a non-fatal `InsufficientMemoryWarning` if estimated memory exceeds available RAM
-    (or if available memory cannot be determined).
+    Issues a non-fatal `InsufficientMemoryWarning` if estimated memory exceeds available RAM.
 
     Parameters
     ----------
     estimated_bytes : int
         Estimated peak memory footprint in bytes.
+
     available_bytes : int, optional
         Available system memory in bytes. Queried dynamically if None.
+
     task_name : str, optional
         Descriptive name of the operation for the warning message.
+
+    warn_if_failed : bool, optional (default False)
+        If True raise a warning if the memory check fails.
     """
     if available_bytes is None:
         available_bytes = get_available_system_memory()
 
-    if available_bytes is None:
+    if available_bytes is None and warn_if_failed:
         msg = (
             "Unable to resolve available system memory. Cannot determine whether or not operation"
             + " can be successfully performed within memory budget."

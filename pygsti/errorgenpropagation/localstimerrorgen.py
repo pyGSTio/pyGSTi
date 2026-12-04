@@ -214,14 +214,6 @@ def _slow_support_mask(bel_strings: tuple[str, ...]) -> int:
     return mask
 
 
-# Use the cython implementation of the mask construction when the extensions are built
-# (2-8x faster than the pure-python version); fall back to the latter otherwise.
-try:
-    from pygsti.tools.errorgenpropagation.fasterrgencalc import fast_support_mask as support_mask_from_strings
-except ImportError:
-    support_mask_from_strings = _slow_support_mask
-
-
 #TODO: Split this into a parent class and subclass for markovian and non-markovian
 #propagation. There is some overhead in instantiating the NM version of these labels
 #which we can avoid and make markovian applications much more efficient (label instantiation
@@ -610,4 +602,12 @@ class LocalStimErrorgenLabel(_ElementaryErrorgenLabel):
         """
         return _LEEL(self.errorgen_type, self._hashable_basis_element_labels)
 
-
+# Use the cython implementation of the mask construction when the extensions are built
+# (2-8x faster than the pure-python version); fall back to the latter otherwise.
+try:
+    from pygsti.tools.errorgenpropagation.fasterrgencalc import fast_support_mask as support_mask_from_strings
+except ImportError as err:
+    if 'most likely due to a circular import' in str(err):
+        raise
+    support_mask_from_strings = _slow_support_mask
+    

@@ -16,6 +16,7 @@ routines were extracted from `pygsti.tools.errgenproptools`.
 #***************************************************************************************************
 from __future__ import annotations
 import warnings as _warnings
+import inspect as _inspect
 
 try:
     import stim
@@ -107,99 +108,102 @@ def errgen_coeff_label_to_stim_pauli_strs(err_gen_coeff_label: Union[_GEEL, _LEE
         raise ValueError('Only `GlobalElementaryErrorgenLabel and LocalElementaryErrorgenLabel is currently supported.')
 
 # ------- Error Generator Math -------------# 
+def about_extended_eeg_conventions() -> None:
+    """
+    This function only prints this text; it exists so that
+    `help(about_extended_eeg_conventions)` finds it.
+    
+    Extended elementary error generator conventions
+    -----------------------------------------------
+    The analytic formulas for the commutator and the composition of two elementary error
+    generators (implemented by `error_generator_commutator` and `error_generator_composition`)
+    are written in terms of an *extended* family of elementary error generators (EEGs) whose
+    indices are products, commutators or anticommutators of the input Paulis. Such an index
+    carries a phase, may be the identity and may coincide with the other index of the same
+    term. The code transcribes the formulas term by term through the four emitters `_H`,
+    `_S`, `_C` and `_A`, which reduce each extended term to a canonical
+    `LocalStimErrorgenLabel` (or drop it if it is zero) using the identities below. Keep
+    these in mind when comparing the code with the formulas, e.g. those in the Supplemental
+    Note "Formulae for efficiently manipulating elementary error generators" of *Approximate
+    simulation of Clifford circuits with small Markovian errors* (whose notation is used
+    throughout).
 
-"""
-Extended elementary error generator conventions
------------------------------------------------
-The analytic formulas for the commutator and the composition of two elementary error
-generators (implemented by `error_generator_commutator` and `error_generator_composition`)
-are written in terms of an *extended* family of elementary error generators (EEGs) whose
-indices are products, commutators or anticommutators of the input Paulis. Such an index
-carries a phase, may be the identity and may coincide with the other index of the same
-term. The code transcribes the formulas term by term through the four emitters `_H`,
-`_S`, `_C` and `_A`, which reduce each extended term to a canonical
-`LocalStimErrorgenLabel` (or drop it if it is zero) using the identities below. Keep
-these in mind when comparing the code with the formulas, e.g. those in the Supplemental
-Note "Formulae for efficiently manipulating elementary error generators" of *Approximate
-simulation of Clifford circuits with small Markovian errors* (whose notation is used
-throughout).
+    Signed Paulis
+        A product of Paulis is represented by the pair `(phase, P)` returned by
+        `pauli_product`, `com` and `acom`: `P` is an unsigned `stim.PauliString` and `phase`
+        is +1, -1, +i or -i. For `com` and `acom` the pair represents `P1 P2 -/+ P2 P1`, so
+        `phase` is +-2 or +-2i (and they return `None` when the (anti)commutator vanishes;
+        every emitter treats a `None` index as a zero term). An index may also be given as
+        the triple `(phase, P, s)` with `s = bel_str(P)` already rendered; this is used for
+        the input Paulis, whose strings the input labels already hold, so that they are not
+        rendered again. An unsigned input Pauli is thus written `(1, P, s)`. Phases are folded
+        into the rate of the emitted term as
 
-Signed Paulis
-    A product of Paulis is represented by the pair `(phase, P)` returned by
-    `pauli_product`, `com` and `acom`: `P` is an unsigned `stim.PauliString` and `phase`
-    is +1, -1, +i or -i. For `com` and `acom` the pair represents `P1 P2 -/+ P2 P1`, so
-    `phase` is +-2 or +-2i (and they return `None` when the (anti)commutator vanishes;
-    every emitter treats a `None` index as a zero term). An index may also be given as
-    the triple `(phase, P, s)` with `s = bel_str(P)` already rendered; this is used for
-    the input Paulis, whose strings the input labels already hold, so that they are not
-    rendered again. An unsigned input Pauli is thus written `(1, P, s)`. Phases are folded
-    into the rate of the emitted term as
+            H_{wP}       = w   H_P
+            S_{wP}       = w w* S_P = S_P  (S_L = L . L^dag - ½{L^dag L, .} contains L twice,
+                                            once conjugated, so a unit phase contributes
+                                            |w|^2 = 1; the paper writes w^2, its w being +-1)
+            C_{wP,vQ}    = w v C_{P,Q} (Assumes phases are real-valued)
+            A_{wP,vQ}    = w v A_{P,Q} (Assumes phases are real-valued)
 
-        H_{wP}       = w   H_P
-        S_{wP}       = w w* S_P = S_P  (S_L = L . L^dag - ½{L^dag L, .} contains L twice,
-                                        once conjugated, so a unit phase contributes
-                                        |w|^2 = 1; the paper writes w^2, its w being +-1)
-        C_{wP,vQ}    = w v C_{P,Q} (Assumes phases are real-valued)
-        A_{wP,vQ}    = w v A_{P,Q} (Assumes phases are real-valued)
+    Identity indices
+        H_I = S_I = 0,   C_{I,Q} = C_{P,I} = 0,   A_{I,Q} = H_Q,   A_{P,I} = -H_P.
 
-Identity indices
-    H_I = S_I = 0,   C_{I,Q} = C_{P,I} = 0,   A_{I,Q} = H_Q,   A_{P,I} = -H_P.
+    Repeated indices
+        C_{P,P} = 2 S_P,   A_{P,P} = 0.
 
-Repeated indices
-    C_{P,P} = 2 S_P,   A_{P,P} = 0.
+    Canonical ordering
+        The two basis element labels of a 'C' or 'A' label are stored sorted, lexicographically
+        on their 'I'-padded strings with 'I' < 'X' < 'Y' < 'Z' (`bel_str`, `bel_less_than`).
+        C is symmetric, so swapping is free; A is antisymmetric, so a swap negates the rate:
+        C_{Q,P} = C_{P,Q},  A_{Q,P} = -A_{P,Q}.
 
-Canonical ordering
-    The two basis element labels of a 'C' or 'A' label are stored sorted, lexicographically
-    on their 'I'-padded strings with 'I' < 'X' < 'Y' < 'Z' (`bel_str`, `bel_less_than`).
-    C is symmetric, so swapping is free; A is antisymmetric, so a swap negates the rate:
-    C_{Q,P} = C_{P,Q},  A_{Q,P} = -A_{P,Q}.
+    Operand order and weights
+        `error_generator_commutator(e1, e2)` computes [e1, e2],
+        `error_generator_anticommutator(e1, e2)` computes {e1, e2} = e1[e2[.]] + e2[e1[.]] and
+        `error_generator_composition(e1, e2)` computes e1[e2[.]] (e1 applied after e2). All
+        return a list of `(LocalStimErrorgenLabel, rate)` pairs, each rate already multiplied
+        by the `weight` argument; the same label may appear more than once and the caller is
+        expected to accumulate.
 
-Operand order and weights
-    `error_generator_commutator(e1, e2)` computes [e1, e2],
-    `error_generator_anticommutator(e1, e2)` computes {e1, e2} = e1[e2[.]] + e2[e1[.]] and
-    `error_generator_composition(e1, e2)` computes e1[e2[.]] (e1 applied after e2). All
-    return a list of `(LocalStimErrorgenLabel, rate)` pairs, each rate already multiplied
-    by the `weight` argument; the same label may appear more than once and the caller is
-    expected to accumulate.
+    Anticommutators and Pauli conjugation
+        Every term of a composition e1[e2[.]] recurs in the reversed composition e2[e1[.]] with
+        the same label and a coefficient of the same magnitude, so it lands in exactly one of
+        the commutator (opposite signs) and the anticommutator (equal signs):
+        e1 o e2 = ½([e1, e2] + {e1, e2}) term by term. The anticommutation relations are thus
+        the even-sign complements of the commutation relations.
 
-Anticommutators and Pauli conjugation
-    Every term of a composition e1[e2[.]] recurs in the reversed composition e2[e1[.]] with
-    the same label and a coefficient of the same magnitude, so it lands in exactly one of
-    the commutator (opposite signs) and the anticommutator (equal signs):
-    e1 o e2 = ½([e1, e2] + {e1, e2}) term by term. The anticommutation relations are thus
-    the even-sign complements of the commutation relations.
+        The stochastic generator is conjugation minus identity, S_Q = 𝒬 - 1 with 𝒬[rho] = Q rho Q,
+        and 𝒬 applied to any elementary error generator X is again a (trace-annihilating)
+        combination of elementary error generators, `pauli_conjugation_composition(Q, X)`:
 
-    The stochastic generator is conjugation minus identity, S_Q = 𝒬 - 1 with 𝒬[rho] = Q rho Q,
-    and 𝒬 applied to any elementary error generator X is again a (trace-annihilating)
-    combination of elementary error generators, `pauli_conjugation_composition(Q, X)`:
+            𝒬 H_P     = -A_{QP,Q} if [Q,P] = 0,  -i C_{QP,Q} if {Q,P} = 0
+            𝒬 S_P     = S_R - S_Q,  R = QP / phase(QP)
+            𝒬 C_{P,R}, 𝒬 A_{P,R} : the S_Q o C / S_Q o A composition tables without their
+                                leading -C_{P,R} / -A_{P,R} term
 
-        𝒬 H_P     = -A_{QP,Q} if [Q,P] = 0,  -i C_{QP,Q} if {Q,P} = 0
-        𝒬 S_P     = S_R - S_Q,  R = QP / phase(QP)
-        𝒬 C_{P,R}, 𝒬 A_{P,R} : the S_Q o C / S_Q o A composition tables without their
-                               leading -C_{P,R} / -A_{P,R} term
+        (The S row: Q (P rho P - rho) Q = R rho R - Q rho Q = (R rho R - rho) - (Q rho Q - rho);
+        the phase of QP drops out because rho is conjugated by (QP) and (QP)^dag. Conjugation
+        composed with *conjugation*, 𝒬 o 𝒫 = ℛ = S_R + 1, is unital and is deliberately not
+        offered: it is not a combination of error generators.)
 
-    (The S row: Q (P rho P - rho) Q = R rho R - Q rho Q = (R rho R - rho) - (Q rho Q - rho);
-    the phase of QP drops out because rho is conjugated by (QP) and (QP)^dag. Conjugation
-    composed with *conjugation*, 𝒬 o 𝒫 = ℛ = S_R + 1, is unital and is deliberately not
-    offered: it is not a combination of error generators.)
+        Writing an elementary error generator as a sum of monomials rho -> U rho V, conjugating
+        a monomial by 𝒬 on both sides multiplies it by (-1)^{ω(Q, UV)}, where ω(Q, T) is 0 if the
+        Paulis commute and 1 if they anticommute. All monomials of one generator share the
+        product UV up to phase - its *total Pauli* T_X: P for H_P, I for S_P, PR for C_{P,R} and
+        A_{P,R}. Hence 𝒬 X 𝒬 = (-1)^{ω(Q,T_X)} X and, since X o 𝒬 = 𝒬 o (𝒬 X 𝒬),
 
-    Writing an elementary error generator as a sum of monomials rho -> U rho V, conjugating
-    a monomial by 𝒬 on both sides multiplies it by (-1)^{ω(Q, UV)}, where ω(Q, T) is 0 if the
-    Paulis commute and 1 if they anticommute. All monomials of one generator share the
-    product UV up to phase - its *total Pauli* T_X: P for H_P, I for S_P, PR for C_{P,R} and
-    A_{P,R}. Hence 𝒬 X 𝒬 = (-1)^{ω(Q,T_X)} X and, since X o 𝒬 = 𝒬 o (𝒬 X 𝒬),
+            S_Q o X  = 𝒬X - X,      X o S_Q = (-1)^{ω(Q,T_X)} 𝒬X - X,
+            {S_Q, X} = (1 + (-1)^{ω(Q,T_X)}) 𝒬X - 2X .
 
-        S_Q o X  = 𝒬X - X,      X o S_Q = (-1)^{ω(Q,T_X)} 𝒬X - X,
-        {S_Q, X} = (1 + (-1)^{ω(Q,T_X)}) 𝒬X - 2X .
-
-    The -X / -2X terms (the -1 inside S_Q acting on the partner) are called the *bleed*
-    terms below; when Q anticommutes with T_X the anticommutator is pure bleed, {S_Q, X} =
-    -2X. `_commuting_product` (used by the Taylor expansion) exploits this to recover all
-    bleed terms of a product in closed form instead of emitting them label by label.
-"""
-
+        The -X / -2X terms (the -1 inside S_Q acting on the partner) are called the *bleed*
+        terms below; when Q anticommutes with T_X the anticommutator is pure bleed, {S_Q, X} =
+        -2X. `_commuting_product` (used by the Taylor expansion) exploits this to recover all
+        bleed terms of a product in closed form instead of emitting them label by label.
+    """
+    print(_inspect.getdoc(about_extended_eeg_conventions))
 # ---------------------------------------------------------------------------------------
-# Term emitters. See "Extended elementary error generator conventions" in the module
+# Term emitters. See "Extended elementary error generator conventions" in the `about_extended_eeg_conventions`
 # docstring for the identities they apply.
 #
 # Each emitter appends one term of a formula, coeff * G_{index(es)}, to `terms` as a
@@ -423,8 +427,8 @@ def error_generator_commutator(errorgen_1: _LSE, errorgen_2: _LSE, weight: compl
     Returns the commutator of two error generators. I.e. [errorgen_1, errorgen_2].
 
     The result is assembled from the analytic commutation relations of the elementary
-    error generators; see "Extended elementary error generator conventions" in the module
-    docstring for how the terms of those formulas map onto the returned labels.
+    error generators; see "Extended elementary error generator conventions" in :func:`about_extended_eeg_conventions` 
+    for how the terms of those formulas map onto the returned labels.
 
     Parameters
     ----------
@@ -466,8 +470,8 @@ def error_generator_composition(errorgen_1: _LSE, errorgen_2: _LSE, weight: comp
     Returns the composition of two error generators. I.e. errorgen_1[errorgen_2[\cdot]].
 
     The result is assembled from the analytic composition rules of the elementary error
-    generators; see "Extended elementary error generator conventions" in the module
-    docstring for how the terms of those formulas map onto the returned labels.
+    generators; see "Extended elementary error generator conventions" in :func:`about_extended_eeg_conventions`
+    for how the terms of those formulas map onto the returned labels.
 
     Parameters
     ----------
@@ -505,7 +509,7 @@ def error_generator_anticommutator(errorgen_1: _LSE, errorgen_2: _LSE, weight: c
 
     The result is assembled from the analytic anticommutation relations of the elementary
     error generators (the even-sign complements of the commutation relations; see
-    "Anticommutators and Pauli conjugation" in the module docstring). 
+    "Anticommutators and Pauli conjugation" in :func:`about_extended_eeg_conventions`). 
     Together with `error_generator_commutator` it
     decomposes the composition: e1 o e2 = ½([e1, e2] + {e1, e2}), term by term. The
     anticommutator emits fewer terms than either composition, because the terms of a
@@ -555,8 +559,8 @@ def pauli_conjugation_composition(pauli: stim.PauliString, errorgen: _LSE, weigh
 
     The conjugation by a Pauli is the stochastic generator plus the identity,
     𝒬 = S_Q + 1, so this is `error_generator_composition(S_Q, errorgen)` with the
-    `-errorgen` term removed; see "Anticommutators and Pauli conjugation" in the module
-    docstring for the four relations (one per type of `errorgen`). The result is a combination of
+    `-errorgen` term removed; see "Anticommutators and Pauli conjugation" in the :func:`about_extended_eeg_conventions`
+    for the four relations (one per type of `errorgen`). The result is a combination of
     elementary error generators for every type of `errorgen`, including S
     (𝒬 S_P = S_R - S_Q with R the phase-stripped product QP): conjugating a
     trace-annihilating map leaves it trace annihilating.
@@ -1504,7 +1508,7 @@ def _conjugation_A(Q: _SignedPauli, errorgen: _LSE, w: complex, identity: str) -
 # here), never up front as in the composition handlers.
 #
 # Handlers with an S operand emit the "bleed" term -2X (the -1 in S_Q = 𝒬 - 1 acting on the
-# partner X, see the module docstring) as a fresh label through the emitters, like every
+# partner X, see :func:`about_extended_eeg_conventions`) as a fresh label through the emitters, like every
 # other term, and then the conjugation part (1 + (-1)^ω(Q,T_X)) 𝒬X through the conjugation
 # handlers above; the ω test is on the pairs (Q, P), (Q, R) commuting alike. This keeps the
 # emission structure of these handlers identical to the commutator handlers'. It is not the
@@ -1836,7 +1840,7 @@ def pauli_product(P1: stim.PauliString, P2: stim.PauliString) -> tuple[complex, 
     return (phase, P3)
 
 
-def errorgen_pauli_action(errorgen: _LSE, pauli: stim.PauliString) -> tuple[float, stim.PauliString]:
+def errorgen_pauli_action(errorgen: _LSE, pauli: stim.PauliString) -> Union[tuple[float, stim.PauliString], tuple[float, stim.PauliString], None]:
     """
     Apply the specified error generator to a given Pauli operator.
 

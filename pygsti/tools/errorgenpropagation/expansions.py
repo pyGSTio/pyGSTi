@@ -58,6 +58,7 @@ from .parallelutils import (
     _MagnusPhase2Evaluator,
     _merge_pair_indexed_string_dictionaries,
     _generate_balanced_magnus_pairs,
+    _LPT_ALPHA_PARAM,
     _CommutingProductSliceWorker,
 )
 
@@ -298,11 +299,10 @@ def magnus_expansion(errorgen_layers: list[_ErrorgenDict], magnus_order: Literal
             identity = 'I'*len(next(iter(layer)).basis_element_labels[0])
             break
 
-    # NOTE: The automatic memory headroom check for the Magnus expansion is disabled for now. Empirical
-    # testing (4 to 100 qubits, orders 2 and 3, serial and parallel) found that both the worst-case
-    # estimate (`estimate_magnus_peak_memory`) and the support-aware estimate
-    # (`_estimate_magnus_peak_memory_from_layers`) overestimate actual memory use by too much to be
-    # practically useful at present.
+    # NOTE: This is the natural place to check memory usage of the Magnus expansion. We ran tests
+    # using `estimate_magnus_peak_memory` and `_estimate_magnus_peak_memory_from_layers`
+    # for various configurations (4 to 100 qubits, orders 2 and 3, serial and parallel). The estimates 
+    # were too far above the truth to be useful, so no memory check for now.
     #
     # if len(errorgen_layers) > 1 and magnus_order >= 2 and identity is not None:
     #     n_q = len(identity)
@@ -372,11 +372,9 @@ def _second_order_magnus_term(errorgen_layers: list[_ErrorgenDict], identity: Op
         rates combined according to the second order of the magnus expansion.
     """
     errorgen_pairs = []
-    pair_weights = []
     for i in range(len(errorgen_layers)):
         for j in range(i):
             errorgen_pairs.append((errorgen_layers[i], errorgen_layers[j]))
-            pair_weights.append(len(errorgen_layers[i]) * len(errorgen_layers[j]))
     
     # precompute an identity string for comparisons in commutator calculations if one is not provided.
     if identity is None and errorgen_layers:
@@ -396,7 +394,7 @@ def _second_order_magnus_term(errorgen_layers: list[_ErrorgenDict], identity: Op
     n_q = len(identity)
     avg_terms = sum(len(l) for l in errorgen_layers) // max(1, len(errorgen_layers))
 
-    if workers == 1 or num_workers is None and pool is None or not _par._should_parallelize_magnus(len(errorgen_layers), avg_terms, num_workers=workers, n_qubits=n_q):
+    if workers == 1 or num_workers is None and pool is None or not _should_parallelize_magnus(len(errorgen_layers), avg_terms, num_workers=workers, n_qubits=n_q):
         # accumulate the second-order correction, (1/2)[A(t1), A(t2)] over all layer pairs sequentially
         second_order_comm_dict = {}
         for errorgen_layer_1, errorgen_layer_2 in errorgen_pairs:
@@ -406,7 +404,7 @@ def _second_order_magnus_term(errorgen_layers: list[_ErrorgenDict], identity: Op
 
     # Parallel pairwise reduction across workers with dynamic capacity slicing and streaming reduction
     tasks, task_weights = _generate_balanced_magnus_pairs(
-        errorgen_layers, workers, alpha=0.45, include_indices=False
+        errorgen_layers, workers, alpha=_LPT_ALPHA_PARAM, include_indices=False
     )
     evaluator = _MagnusPairEvaluator(identity, truncation_threshold)
     second_order_str_dict = _parallel_pair_reduce(
@@ -500,8 +498,7 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
     avg_terms = sum(len(l) for l in errorgen_layers) // max(1, len(errorgen_layers))
     num_layers = len(errorgen_layers)
 
-    if workers == 1 or num_workers is None and pool is None or not _par._should_parallelize_magnus(num_layers, avg_terms, num_workers=workers, n_qubits=n_q):
-        # Sequential execution path (100% untouched)
+    if workers == 1 or num_workers is None and pool is None or not _should_parallelize_magnus(num_layers, avg_terms, num_workers=workers, n_qubits=n_q):
         second_order_comm_dict = {}
         third_order_comm_dict = {}
         held_columns = [{} for _ in range(num_layers)]
@@ -548,7 +545,7 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
 
     # Two-Phase Parallel Evaluation with Dynamic Capacity Slicing and Streaming Reduction
     p1_tasks, p1_weights = _generate_balanced_magnus_pairs(
-        errorgen_layers, workers, alpha=0.45, include_indices=True
+        errorgen_layers, workers, alpha=_LPT_ALPHA_PARAM, include_indices=True
     )
 
     p1_evaluator = _MagnusPhase1PairEvaluator(identity, truncation_threshold)
@@ -695,7 +692,6 @@ def zassenhaus_formula(errorgen_groups: list[_ErrorgenDict], zassenhaus_order: L
          
     return zassenhaus_formula_dicts
 
-# TODO: Refactor a bunch of the code in this module to use this helper function.
 # define a helper function to do a layerwise commutator accumulating all of the pairwise terms into a single list.
 def _accumulate_layer_pairwise_commutators(target: dict[_LSE, complex], errorgen_layer_1: dict[_LSE, _Rate],
                                            errorgen_layer_2: dict[_LSE, _Rate], identity: Optional[str],

@@ -99,7 +99,7 @@ class ErrgenSensitivitiesTester(BaseCase):
                 phi_num = _eprop.phi_numerical(self.circuit_tableau_3Q, bit_string, pauli_1, pauli_2)
                 phi_analytic = _eprop.phi(self.circuit_tableau_3Q, bit_string, pauli_1, pauli_2)
                 if abs(phi_num - phi_analytic) > 1e-4:
-                    _eprop.phi(self.circuit_tableau_3Q, bit_string, pauli_1, pauli_2, debug=True)
+                    _eprop.phi(self.circuit_tableau_3Q, bit_string, pauli_1, pauli_2)
                     raise ValueError(f'{pauli_1}, {pauli_2}, {bit_string}, {phi_num=}, {phi_analytic=}')
 
     def test_bulk_phi(self):
@@ -162,17 +162,6 @@ class ErrgenSensitivitiesTester(BaseCase):
                     raise ValueError('Bulk and individually computed alpha values are different.')
 
     def test_slow_bulk_alpha_weight_1_active_generators(self):
-        # Regression test for a bug in the pure-Python `slow_bulk_alpha` fallback (the function
-        # used whenever the Cython `fasterrgencalc` extension is unavailable -- `bulk_alpha` is
-        # simply aliased to the Cython `fast_bulk_alpha` when it *is* available, which silently
-        # masks this bug in the common case). The "A1" branch (weight-1 'A'-type generators whose
-        # two Paulis anticommute -- i.e. essentially *every* weight-1 A-type generator, since any
-        # two distinct single-qubit Paulis anticommute) assigned to `sensitivities_by_bitstring`
-        # (the function's entire return array) instead of the per-iteration local `sensitivity`,
-        # which was then read on the very next line -- an UnboundLocalError. This test calls
-        # `slow_bulk_alpha` directly (bypassing the Cython alias) to exercise the actual
-        # pure-Python code path, regardless of whether the Cython extension happens to be built
-        # in the current environment.
         tableau = stim.PauliString('XI').to_tableau()
         errgen = _LSE('A', [stim.PauliString('X'), stim.PauliString('Y')])
         bitstrings = ['00', '01', '10', '11']

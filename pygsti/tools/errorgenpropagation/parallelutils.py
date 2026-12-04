@@ -57,6 +57,7 @@ __all__ = [
     'estimate_magnus_peak_memory',
     'estimate_taylor_peak_memory',
     'estimate_bulk_alpha_peak_memory',
+    'estimate_propagation_peak_memory'
 ]
 
 
@@ -98,21 +99,21 @@ DEFAULT_PARALLEL_THRESHOLDS: Final[_MappingProxyType] = _MappingProxyType({
     'small': _MappingProxyType({   # n <= 16 qubits
         'min_km_alpha': 1000,
         'min_magnus_pairs': 4,
-        'min_magnus_terms': 100,
+        'min_terms_per_magnus_layer': 100,
         'min_layer_prop_depth': 16,
         'min_terms_commuting_product': 1000,
     }),
     'medium': _MappingProxyType({  # 16 < n <= 64 qubits
         'min_km_alpha': 500,
         'min_magnus_pairs': 2,
-        'min_magnus_terms': 50,
+        'min_terms_per_magnus_layer': 50,
         'min_layer_prop_depth': 8,
         'min_terms_commuting_product': 500,
     }),
     'large': _MappingProxyType({   # n > 64 qubits
         'min_km_alpha': 250,
         'min_magnus_pairs': 2,
-        'min_magnus_terms': 50,
+        'min_terms_per_magnus_layer': 50,
         'min_layer_prop_depth': 4,
         'min_terms_commuting_product': 250,
     }),
@@ -124,11 +125,15 @@ _MANUAL_PARALLEL_OVERRIDES: dict[str, Any] = {}
 # Names of the parallelized operations accepted by `force_parallel` / `force_serial`.
 _PARALLEL_OPERATIONS = frozenset({'alpha', 'magnus', 'layer_prop', 'commuting_product'})
 
+# Alpha parameter for longest-processing-time first parallel load balancing algorithm using variant of 
+# greedy algorithm from Graham's LPT theorem.
+_LPT_ALPHA_PARAM: float = 0.45
+
 
 def configure_errorgen_propagation_parallelization(
     min_km_alpha: Optional[int] = None,
     min_magnus_pairs: Optional[int] = None,
-    min_terms_per_magnus_pair: Optional[int] = None,
+    min_terms_per_magnus_layer: Optional[int] = None,
     min_layer_prop_depth: Optional[int] = None,
     min_terms_commuting_product: Optional[int] = None,
     force_parallel: Optional[Union[bool, Sequence[str]]] = None,
@@ -148,7 +153,7 @@ def configure_errorgen_propagation_parallelization(
     min_magnus_pairs : int, optional
         Minimum number of layer pairs (L * (L - 1) / 2) required to engage chunked
         parallel pairwise reduction in `_second_order_magnus_term` and `magnus_expansion`.
-    min_terms_per_magnus_pair : int, optional
+    min_terms_per_magnus_layer : int, optional
         Minimum average error generator terms per layer required to engage parallel
         Magnus expansion.
     min_layer_prop_depth : int, optional
@@ -202,8 +207,8 @@ def configure_errorgen_propagation_parallelization(
         _MANUAL_PARALLEL_OVERRIDES["min_km_alpha"] = int(min_km_alpha)
     if min_magnus_pairs is not None:
         _MANUAL_PARALLEL_OVERRIDES["min_magnus_pairs"] = int(min_magnus_pairs)
-    if min_terms_per_magnus_pair is not None:
-        _MANUAL_PARALLEL_OVERRIDES["min_terms_per_magnus_pair"] = int(min_terms_per_magnus_pair)
+    if min_terms_per_magnus_layer is not None:
+        _MANUAL_PARALLEL_OVERRIDES["min_terms_per_magnus_layer"] = int(min_terms_per_magnus_layer)
     if min_layer_prop_depth is not None:
         _MANUAL_PARALLEL_OVERRIDES["min_layer_prop_depth"] = int(min_layer_prop_depth)
     if min_terms_commuting_product is not None:
@@ -631,7 +636,7 @@ def _should_parallelize_magnus(
     # Each manual override replaces only its own default-table cutoff.
     cutoffs = DEFAULT_PARALLEL_THRESHOLDS[_qubit_scale_tier(n_qubits)]
     min_pairs = _MANUAL_PARALLEL_OVERRIDES.get("min_magnus_pairs", cutoffs['min_magnus_pairs'])
-    min_terms = _MANUAL_PARALLEL_OVERRIDES.get("min_terms_per_magnus_pair", cutoffs['min_magnus_terms'])
+    min_terms = _MANUAL_PARALLEL_OVERRIDES.get("min_terms_per_magnus_layer", cutoffs['min_terms_per_magnus_layer'])
     return n_pairs >= min_pairs and avg_terms_per_layer >= min_terms
 
 
@@ -669,6 +674,83 @@ def _should_parallelize_commuting_product(
     threshold = DEFAULT_PARALLEL_THRESHOLDS[_qubit_scale_tier(n_qubits)]['min_terms_commuting_product']
     return w >= threshold
 
+def estimate_propagation_peak_memory(
+    n_qubits: int,
+    n_layers: int,
+    avg_errorgens_per_layer: int,
+    num_workers: Union[int, str, None] = "auto",
+) -> int:
+    """
+    Estimates the additional peak memory in bytes (beyond the calling process's existing
+    footprint) needed for single-circuit layer propagation.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Number of qubits in the circuit.
+    n_layers : int
+        Number of circuit layers (L).
+    avg_errorgens_per_layer : int
+        Average number of elementary error generator terms per layer (K).
+    num_workers : int, str, or None, optional
+        Target worker count (defaults to "auto").
+
+    Returns
+    -------
+    int
+        Estimated peak memory footprint in bytes.
+    """
+    w = _determine_num_workers(num_workers)
+    if w < 1:
+        raise ValueError(f"Worker count must be at least 1, got {w}.")
+    master_base = 0  # the calling process's footprint is already excluded from available memory
+    worker_base = _WORKER_PROCESS_BASELINE_BYTES if w > 1 else 0
+    bytes_per_term = measure_lse_entry_size(n_qubits)
+    layers_per_worker = max(1, n_layers // max(1, w))
+    worker_buffer = (layers_per_worker * avg_errorgens_per_layer * bytes_per_term) if w > 1 else 0
+    master_layers_bytes = n_layers * avg_errorgens_per_layer * bytes_per_term
+    total_bytes = master_base + master_layers_bytes + (w * worker_base) + (w * worker_buffer)
+    return int(total_bytes)
+
+
+def _should_parallelize_layer_prop(
+    n_qubits: int,
+    num_layers: int,
+    avg_terms_per_layer: int,
+    num_workers: Union[int, str, None] = "auto",
+) -> bool:
+    """
+    Internal helper: determines whether layer propagation should be parallelized across layer blocks.
+    """
+    workers = _determine_num_workers(num_workers)
+    if workers < 1:
+        raise ValueError(f"Worker count must be at least 1, got {workers}.")
+    if workers == 1:
+        return False
+
+    forced = _forced_parallelism_mode("layer_prop")
+    if forced is not None:
+        return forced
+
+    min_depth = _MANUAL_PARALLEL_OVERRIDES.get("min_layer_prop_depth", None)
+    if min_depth is not None:
+        return num_layers >= min_depth
+
+    cutoffs = DEFAULT_PARALLEL_THRESHOLDS[_qubit_scale_tier(n_qubits)]
+    return num_layers >= cutoffs['min_layer_prop_depth']
+
+
+def _prop_layer_chunk_worker(chunk_items):
+    """Module-level task runner for chunked layer propagation (picklable under spawn)."""
+    with _cyclic_gc_paused():
+        chunk_results = []
+        for idx, err_l, prop_l in chunk_items:
+            new_d = {}
+            for lbl, rate in err_l.items():
+                res = lbl.propagate_error_gen_tableau(prop_l, rate)
+                new_d[res[0]] = res[1]
+            chunk_results.append((idx, new_d))
+        return chunk_results
 
 def _lse_from_string_rep(rep: str, n: int) -> _LSE:
     """Reconstruct a LocalStimErrorgenLabel from its cached string representation."""

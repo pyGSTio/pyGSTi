@@ -531,3 +531,26 @@ class ErrgenAlgebraTester(BaseCase):
         for name, impl in impls.items():
             for s1, s2 in cases:
                 self.assertEqual(impl(s1, s2), reference(s1, s2), f'{name}: {s1} * {s2}')
+
+    def test_cython_label_helpers_bound_after_errorpropagator_import(self):
+        """
+        Importing `pygsti.errorgenpropagation` first (as `errorpropagator` does) must still bind
+        `bel_product_str` and `support_mask_from_strings` to their Cython versions. An earlier
+        import-time binding hit an import cycle there and silently fell back to pure Python.
+        This runs in a fresh interpreter because the outcome depends on import order, and this
+        test process has already imported `pygsti.tools.errorgenpropagation`.
+        """
+        try:
+            from pygsti.tools.errorgenpropagation import fasterrgencalc  # noqa: F401
+        except ImportError:
+            self.skipTest('Cython extensions are not built')
+        import subprocess
+        import sys
+        code = (
+            "import pygsti.errorgenpropagation.errorpropagator\n"
+            "from pygsti.errorgenpropagation import localstimerrorgen as L\n"
+            "L.bel_product_str('X', 'Y')\n"
+            "print(L.bel_product_str.__name__, L.support_mask_from_strings.__name__)\n"
+        )
+        result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.split(), ['fast_bel_product_str', 'fast_support_mask'])

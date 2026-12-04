@@ -52,59 +52,6 @@ from .corrections import *
 from .numerical import *
 from .polynomials import *
 
-# Internal helpers and shared mutable state used by other pyGSTi modules and tests.
-from .errgentypes import _ErrorgenTerms, _ErrorgenDict, _Rate, _SignedPauli, _PairHandler, _F
-
-from .algebra import (
-    _H, _S, _C, _A, _prod, _com, _acom, _index,
-    _commutator_HH, _commutator_HS, _commutator_SH, _commutator_HC, _commutator_CH, _commutator_HA,
-    _commutator_AH, _commutator_SS, _commutator_SC, _commutator_CS, _commutator_SA, _commutator_AS,
-    _commutator_CC, _commutator_CA, _commutator_AC, _commutator_AA,
-    _composition_HH, _composition_HS, _composition_SH, _composition_SS, _composition_HC, _composition_HA,
-    _composition_SC, _composition_SA, _composition_CH, _composition_CS, _composition_AH, _composition_AS,
-    _composition_CC, _composition_CA, _composition_AC, _composition_AA,
-    _conjugation_H, _conjugation_S, _conjugation_C, _conjugation_A,
-    _anticommutator_HH, _anticommutator_HS, _anticommutator_SH, _anticommutator_SS, _anticommutator_HC,
-    _anticommutator_CH, _anticommutator_HA, _anticommutator_AH, _anticommutator_SC, _anticommutator_CS,
-    _anticommutator_SA, _anticommutator_AS, _anticommutator_CC, _anticommutator_CA, _anticommutator_AC,
-    _anticommutator_AA,
-    _COMMUTATOR_HANDLERS, _COMPOSITION_HANDLERS, _ANTICOMMUTATOR_HANDLERS, _CONJUGATION_HANDLERS,
-)
-
-from .parallelutils import (
-    _cyclic_gc_paused, _with_cyclic_gc_paused,
-    _MANUAL_PARALLEL_OVERRIDES, _ACTIVE_PARALLEL_THRESHOLDS, _PARALLEL_OPERATIONS,
-    _normalize_forced_operations, _forced_parallelism_mode, _qubit_scale_tier,
-    _STIM_PAULISTRING_BASE_BYTES, _DICT_SLOT_BYTES,
-    _string_entry_size, _num_distinct_errorgen_labels, _num_labels_with_support_at_most,
-    _layer_support_statistics, _estimate_magnus_peak_memory_from_layers,
-    _should_parallelize_magnus, _should_parallelize_commuting_product, _should_parallelize_alpha,
-    _lse_from_string_rep, _merge_string_dictionaries, _merge_pair_indexed_string_dictionaries,
-    _generate_balanced_magnus_pairs,
-    _MagnusPairEvaluator, _MagnusPhase1PairEvaluator, _MagnusPhase2Evaluator,
-    _CommutingProductSliceWorker, _BulkAlphaWorker, _BulkAlphaPauliWorker,
-    _ALPHA_CALIBRATION_QUBIT_SPAN, _calibration_tableau_and_errorgens, _measure_alpha_throughput_us,
-    _measure_ipc_latency,
-    _MIN_ALPHA_TAU_US, _alpha_tau_us, _fit_alpha_scaling,
-)
-
-from .sensitivities import _real_if_close, _bitstring_to_int, _raw_bulk_alpha, _raw_bulk_alpha_pauli
-
-from .expansions import (
-    _second_order_magnus_term, _second_and_third_order_magnus_terms,
-    _accumulate_layer_pairwise_commutators, _truncated, _accumulate_scaled,
-    _commuting_product, _raw_commuting_product,
-)
-
-from .numerical import _matrix_commutator
-
-from .polynomials import (
-    _truncate_lse_support,
-    _second_order_magnus_term_symbolic_polynomial,
-    _error_generator_layer_pairwise_commutator_symbolic_polynomial,
-    _combined_taylor_expansion_polynomial,
-)
-
 __all__ = [
     # Submodules
     'errgentypes', 'algebra', 'parallelutils', 'sensitivities', 'expansions', 'corrections',

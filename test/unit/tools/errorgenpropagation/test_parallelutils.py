@@ -229,10 +229,10 @@ class ErrgenParallelUtilsTester(BaseCase):
         self.assertFalse(_eprop._forced_parallelism_mode('magnus'))
         configure(reset_to_defaults=True)
 
-        # min_terms_per_magnus_pair takes effect on its own (min_magnus_pairs left at its default).
-        configure(min_terms_per_magnus_pair=10**9)
+        # min_terms_per_magnus_layer takes effect on its own (min_magnus_pairs left at its default).
+        configure(min_terms_per_magnus_layer=10**9)
         self.assertFalse(_eprop._should_parallelize_magnus(100, 500, num_workers=4, n_qubits=4))
-        configure(min_terms_per_magnus_pair=1)
+        configure(min_terms_per_magnus_layer=1)
         self.assertTrue(_eprop._should_parallelize_magnus(100, 2, num_workers=4, n_qubits=4))
         configure(reset_to_defaults=True)
 
