@@ -777,10 +777,19 @@ def _merge_string_dictionaries(d1: dict[str, float], d2: dict[str, float]) -> di
 
 
 class _MagnusPairEvaluator:
-    """Worker task evaluating commutators for a single pair of layers (picklable under spawn)."""
-    def __init__(self, identity, threshold):
+    """
+    Worker task evaluating commutators for a single pair of layers (picklable under spawn).
+
+    When `ipc_threshold > 0`, entries in the worker's partial dictionary with magnitude at most
+    `ipc_threshold` are dropped before converting labels to strings and returning across IPC.
+    Using `ipc_threshold = truncation_threshold / len(tasks)` (the post-slicing task count)
+    ensures that, since partial sums already carry `addl_weight=0.5`, the summed dropped
+    contribution on any label in `Omega_2` is at most `len(tasks) * (T / len(tasks)) = T`.
+    """
+    def __init__(self, identity, threshold, ipc_threshold: float = 0.0):
         self.identity = identity
         self.threshold = threshold
+        self.ipc_threshold = ipc_threshold
 
     def __call__(self, pair):
         from .expansions import _accumulate_layer_pairwise_commutators
@@ -788,16 +797,28 @@ class _MagnusPairEvaluator:
             l1, l2 = pair
             target = {}
             _accumulate_layer_pairwise_commutators(
-                target, l1, l2, self.identity, addl_weight=0.5, truncation_threshold=self.threshold
+                target, l1, l2, self.identity, addl_weight=0.5, pair_truncation_threshold=self.threshold
             )
+            ipc_thr = self.ipc_threshold
+            if ipc_thr > 0.0:
+                return {k._hashable_string_rep: v for k, v in target.items() if abs(v) > ipc_thr}
             return {k._hashable_string_rep: v for k, v in target.items()}
 
 
 class _MagnusPhase1PairEvaluator:
-    """Worker task evaluating commutators for a single pair of layers in Phase 1 of Magnus expansion."""
-    def __init__(self, identity, threshold):
+    """
+    Worker task evaluating commutators for a single pair of layers in Phase 1 of Magnus expansion.
+
+    When `ipc_threshold > 0`, entries in the worker's partial dictionary with magnitude at most
+    `ipc_threshold` are dropped before IPC serialization. Using
+    `ipc_threshold = 2.0 * truncation_threshold / len(p1_tasks)` (the post-slicing task count)
+    accounts for Phase 1 partials carrying weight `1.0` while `Omega_2` scales their sum by
+    `0.5`, bounding the dropped perturbation on any `Omega_2` label by `T`.
+    """
+    def __init__(self, identity, threshold, ipc_threshold: float = 0.0):
         self.identity = identity
         self.threshold = threshold
+        self.ipc_threshold = ipc_threshold
 
     def __call__(self, item):
         from .expansions import _accumulate_layer_pairwise_commutators
@@ -805,16 +826,27 @@ class _MagnusPhase1PairEvaluator:
             i, k, l1, l2 = item
             target = {}
             _accumulate_layer_pairwise_commutators(
-                target, l1, l2, self.identity, truncation_threshold=self.threshold
+                target, l1, l2, self.identity, pair_truncation_threshold=self.threshold
             )
+            ipc_thr = self.ipc_threshold
+            if ipc_thr > 0.0:
+                return {(i, k): {lbl._hashable_string_rep: rate for lbl, rate in target.items() if abs(rate) > ipc_thr}}
             return {(i, k): {lbl._hashable_string_rep: rate for lbl, rate in target.items()}}
 
 
 class _MagnusPhase2Evaluator:
-    """Worker task evaluating outer commutators for Phase 2 of joint 2nd/3rd order Magnus expansion."""
-    def __init__(self, identity, threshold):
+    """
+    Worker task evaluating outer commutators for Phase 2 of joint 2nd/3rd order Magnus expansion.
+
+    When `ipc_threshold > 0`, entries in the worker's partial dictionary with magnitude at most
+    `ipc_threshold` are dropped before IPC serialization. Using
+    `ipc_threshold = truncation_threshold / len(outer_tasks)` (the post-task-construction count)
+    bounds the summed dropped contribution on any `Omega_3` label across all outer tasks by `T`.
+    """
+    def __init__(self, identity, threshold, ipc_threshold: float = 0.0):
         self.identity = identity
         self.threshold = threshold
+        self.ipc_threshold = ipc_threshold
 
     def __call__(self, task):
         from .expansions import _accumulate_layer_pairwise_commutators
@@ -822,8 +854,11 @@ class _MagnusPhase2Evaluator:
             layer, acc, weight = task
             target = {}
             _accumulate_layer_pairwise_commutators(
-                target, layer, acc, self.identity, addl_weight=weight, truncation_threshold=self.threshold
+                target, layer, acc, self.identity, addl_weight=weight, pair_truncation_threshold=self.threshold
             )
+            ipc_thr = self.ipc_threshold
+            if ipc_thr > 0.0:
+                return {lbl._hashable_string_rep: rate for lbl, rate in target.items() if abs(rate) > ipc_thr}
             return {lbl._hashable_string_rep: rate for lbl, rate in target.items()}
 
 

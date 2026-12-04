@@ -21,7 +21,9 @@ except ImportError:
     _warnings.warn(msg)
 
 from itertools import chain, product
+import math as _math
 from math import factorial
+import numpy as _np
 from typing import Literal, Optional, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -136,7 +138,7 @@ def bch_approximation(errgen_layer_1: _ErrorgenDict, errgen_layer_2: _ErrorgenDi
             identity = 'I'*len(next(iter(errgen_layer_1)).basis_element_labels[0]) if errgen_layer_1 else None
             second_order_comm_dict = {}
             _accumulate_layer_pairwise_commutators(second_order_comm_dict, errgen_layer_1, errgen_layer_2, identity,
-                                                   addl_weight=0.5, truncation_threshold=truncation_threshold)
+                                                   addl_weight=0.5, pair_truncation_threshold=truncation_threshold)
             # truncate any terms which are below the truncation threshold following aggregation.
             second_order_comm_dict = _truncated(second_order_comm_dict, truncation_threshold)
 
@@ -154,9 +156,9 @@ def bch_approximation(errgen_layer_1: _ErrorgenDict, errgen_layer_2: _ErrorgenDi
             third_order_comm_dict_2 = {}
             # only a factor of 1/6 (resp. -1/6) is needed because second_order_comm_dict is 1/2 the commutator.
             _accumulate_layer_pairwise_commutators(third_order_comm_dict_1, errgen_layer_1, second_order_comm_dict, identity,
-                                                   addl_weight=(1/6), truncation_threshold=truncation_threshold)
+                                                   addl_weight=(1/6), pair_truncation_threshold=truncation_threshold)
             _accumulate_layer_pairwise_commutators(third_order_comm_dict_2, errgen_layer_2, second_order_comm_dict, identity,
-                                                   addl_weight=-(1/6), truncation_threshold=truncation_threshold)
+                                                   addl_weight=-(1/6), pair_truncation_threshold=truncation_threshold)
             # finally sum these two dictionaries, keeping only terms which are greater than the threshold.
             third_order_comm_dict = third_order_comm_dict_1.copy()
             for lbl, rate in third_order_comm_dict_2.items():
@@ -172,7 +174,7 @@ def bch_approximation(errgen_layer_1: _ErrorgenDict, errgen_layer_2: _ErrorgenDi
             # only need a factor of -1/2 because third_order_comm_dict_1 is 1/12 the nested commutator
             fourth_order_comm_dict = {}
             _accumulate_layer_pairwise_commutators(fourth_order_comm_dict, errgen_layer_2, third_order_comm_dict_1, identity,
-                                                   addl_weight=-0.5, truncation_threshold=truncation_threshold)
+                                                   addl_weight=-0.5, pair_truncation_threshold=truncation_threshold)
             # drop any terms below the truncation threshold after aggregation
             fourth_order_comm_dict = _truncated(fourth_order_comm_dict, truncation_threshold)
             new_errorgen_layer.append(fourth_order_comm_dict)
@@ -196,9 +198,9 @@ def bch_approximation(errgen_layer_1: _ErrorgenDict, errgen_layer_2: _ErrorgenDi
             # Compute the new commutators E, F and G as defined above (no weight adjustments at this
             # stage; they are applied in the next round), each truncated after aggregation.
             E_comm_dict, F_comm_dict, G_comm_dict = {}, {}, {}
-            _accumulate_layer_pairwise_commutators(E_comm_dict, errgen_layer_2, C, identity, truncation_threshold=truncation_threshold)
-            _accumulate_layer_pairwise_commutators(F_comm_dict, errgen_layer_1, B, identity, truncation_threshold=truncation_threshold)
-            _accumulate_layer_pairwise_commutators(G_comm_dict, errgen_layer_1, C, identity, truncation_threshold=truncation_threshold)
+            _accumulate_layer_pairwise_commutators(E_comm_dict, errgen_layer_2, C, identity, pair_truncation_threshold=truncation_threshold)
+            _accumulate_layer_pairwise_commutators(F_comm_dict, errgen_layer_1, B, identity, pair_truncation_threshold=truncation_threshold)
+            _accumulate_layer_pairwise_commutators(G_comm_dict, errgen_layer_1, C, identity, pair_truncation_threshold=truncation_threshold)
             E_comm_dict = _truncated(E_comm_dict, truncation_threshold)
             F_comm_dict = _truncated(F_comm_dict, truncation_threshold)
             G_comm_dict = _truncated(G_comm_dict, truncation_threshold)
@@ -213,7 +215,7 @@ def bch_approximation(errgen_layer_1: _ErrorgenDict, errgen_layer_2: _ErrorgenDi
                                                   (errgen_layer_2, F_comm_dict, (1/30)),  (errgen_layer_1, E_comm_dict, (1/30)),
                                                   (errgen_layer_2, G_comm_dict, -0.1),    (errgen_layer_1, D, 0.2)]:
                 _accumulate_layer_pairwise_commutators(fifth_order_comm_dict, layer, comm_dict, identity,
-                                                       addl_weight=addl_weight, truncation_threshold=truncation_threshold)
+                                                       addl_weight=addl_weight, pair_truncation_threshold=truncation_threshold)
             # keep only terms which are greater than the threshold.
             fifth_order_comm_dict = _truncated(fifth_order_comm_dict, truncation_threshold)
             new_errorgen_layer.append(fifth_order_comm_dict)
@@ -255,7 +257,14 @@ def magnus_expansion(errorgen_layers: list[_ErrorgenDict], magnus_order: Literal
     
     truncation_threshold : float, optional (default 1e-14)
         Threshold for which any error generators with magnitudes below this value
-        are truncated.
+        are truncated. For Magnus orders 2 and 3 this threshold also sets the pair
+        pre-filter cutoffs `T / (4 * sqrt(K * M))` (see `_magnus_pair_cutoffs`), where the
+        square root reflects a random-walk accumulation of the skipped sub-threshold pairs.
+        In a parallel evaluation (`num_workers` or `pool`), workers also drop partial sums
+        below the threshold (or `2 * T` for Phase 1 partials scaled by 0.5) divided by the
+        post-slicing task count before IPC serialization, so the parallel result can differ
+        from the serial one by at most about `truncation_threshold` (analogous to
+        `error_generator_taylor_expansion`).
 
     num_workers : int, str, or None, optional
         Target worker count (defaults to None for sequential execution; pass 'auto'
@@ -338,6 +347,97 @@ def magnus_expansion(errorgen_layers: list[_ErrorgenDict], magnus_order: Literal
 
     return _truncated(new_errorgen_layer_dict, truncation_threshold)
 
+
+# ---------------------------------------------------------------------------------------------
+# Magnus pair pre-filter constants (used by `_magnus_pair_cutoffs`).
+# ---------------------------------------------------------------------------------------------
+
+# Upper bound kappa on |[e1, e2]_lbl| for one commutator of two elementary error generators with unit
+# weight. Exhaustive 1q/2q/3q enumeration of `error_generator_commutator` (benchmarks/staged_v2/
+# enumerate_commutator_coeffs.py) gives max_lbl |[e1, e2]_lbl| = 4.0 for every qubit count. The
+# maximum is attained by the HC/CH, CC, CA/AC and AA sector pairs. The HH, HS/SH, HA/AH, SC/CS and
+# SA/AS pairs have a maximum of 2.0, and SS vanishes identically. A 4x4 per-sector-pair table would
+# lower the cutoff for the 2.0 pairs, but it would not be exact for the others, and the uniform
+# bound keeps one scalar weight cutoff per outer generator e1 (which would allow a sorted early break
+# without per-sector branching in the inner loop). Using the largest bound everywhere makes the
+# cutoff conservative: it is never too large for any sector pair, so accuracy is not sacrificed.
+_MAGNUS_COMMUTATOR_KAPPA_MAX: float = 4.0
+
+# Empirical collision ratio K_emp: the largest observed value of max_collisions / M_proxy across every
+# measured regime (propagated 4q..100q circuits and dense random 2q/3q layers). The maximum is attained
+# at 16 qubits, depth 2, where max_collisions = 712 and M_p1 = 288, giving 712 / 288 = 2.4722. The
+# script test/performance/magnus_collision_multiplicity_calibration.py reproduces this value.
+_MAGNUS_EMPIRICAL_COLLISION_FACTOR: float = 2.472
+
+
+def _magnus_multiplicity_stats(errorgen_layers: list[_ErrorgenDict], n_q: int):
+    """
+    Compute support-aware collision multiplicity statistics (M_p1, M_p2) and raw
+    per-layer support statistics (sizes, counts, max_weight) for Magnus expansions.
+    """
+    num_layers = len(errorgen_layers)
+    sizes, counts, max_weight = _par._layer_support_statistics(errorgen_layers, n_q)
+    if num_layers <= 1 or n_q == 0:
+        return sizes, counts, max_weight, 1.0, 1.0
+    tril = _np.tril(_np.ones((num_layers, num_layers), dtype=bool), k=-1)[:, :, None]
+    m_p1 = max(1.0, float((_np.minimum(counts[:, None, :], counts[None, :, :]) * tril).sum(axis=(0, 1)).max()))
+    m_p2 = max(1.0, float((counts[1:].sum(axis=0) + counts[:-1].sum(axis=0)).max()))
+    return sizes, counts, max_weight, m_p1, m_p2
+
+
+def _magnus_pair_cutoffs(errorgen_layers: list[_ErrorgenDict], n_q: int,
+                         truncation_threshold: float,
+                         include_phase2: bool = False) -> tuple[float, float]:
+    """
+    Compute `(pair_cutoff_m2, pair_cutoff_p2)` for Magnus pair pre-filtering.
+
+    A pair of terms (e1, e2) whose weight `|addl_weight * rate_1 * rate_2|` falls below its cutoff is
+    skipped before its commutator is evaluated. The cutoffs are
+
+        pair_cutoff = T / (kappa * sqrt(K * M))
+
+    where `T` is `truncation_threshold`, `kappa = _MAGNUS_COMMUTATOR_KAPPA_MAX` (4.0),
+    `K = _MAGNUS_EMPIRICAL_COLLISION_FACTOR` (2.472), and `M` is the collision multiplicity proxy:
+    `M = K * M_p1` bounds the overlapping Order 2 layer pairs that can land on one output label
+    (`pair_cutoff_m2`), and `M = K * M_p2` bounds the Order 3 Phase 2 outer-commutator collisions
+    (`pair_cutoff_p2`, only computed when `include_phase2` is True). Here `M_p1` and `M_p2` are the
+    support-aware proxies from `_magnus_multiplicity_stats`.
+
+    Why the cutoff is scaled at all: up to M overlapping layer pairs can deposit contributions on the
+    same output label. Each skipped pair contributes at most its cutoff, so if the contributions add up
+    coherently the accumulated error on one label can reach M * cutoff. Keeping that below `T` would
+    need `cutoff = T / M`.
+
+    Why the square root (a random walk) rather than M (coherent): elementary commutators carry
+    alternating signs. Pauli commutation gives `[P, Q] = +/- 2i R`, with the sign set by whether P and
+    Q commute, and Clifford propagation flips `H`/`C`/`A` signs (`P -> +/- P'`) across layers. For
+    `H`, `C`, and `A` inputs the rates are signed and close to zero-mean (Hamiltonian rates and
+    off-diagonal Kossakowski entries). Stochastic (`S`) input rates are non-negative for CPTP models,
+    yet still cancel as a random walk: `[S_P, S_Q] = 0`, `[*, S]` multiplies `s_P` by a signed
+    `H`/`C`/`A` rate plus alternating Pauli/Clifford signs and never emits `S`, and output `S` terms
+    arise solely from `[H, C]`/`[C, H]`, `[C, A]`/`[A, C]`, and `[A, A]` via `C_{R,R} = 2 S_R`
+    subject to the exact superoperator-trace sum rule `sum_P Omega_k[S_P] = 0` (`k >= 2`), keeping
+    `S`-sector commutator accumulation zero-sum and sign-balanced as well. Sub-threshold contributions
+    landing on one label therefore behave like an uncorrelated random walk, whose standard deviation
+    grows as O(sqrt(M)) rather than O(M) (with the caveat that structured non-Clifford-randomized
+    coherent blocks can align more coherently). The `1 / sqrt(M)` cutoff matches this behaviour; the
+    coherent `1 / M` rule would shrink each cutoff by a further factor of `sqrt(K * M)` (about 27x at
+    M = 288 to about 123x at M = 6088), over-tightening the pre-filter beyond what is needed.
+
+    Returns `(0.0, 0.0)` when `truncation_threshold` is not positive or there is at most one layer, which
+    disables the pre-filter.
+    """
+    if truncation_threshold <= 0.0 or len(errorgen_layers) <= 1:
+        return 0.0, 0.0
+    T = float(truncation_threshold)
+    _, _, _, m_p1, m_p2 = _magnus_multiplicity_stats(errorgen_layers, n_q)
+    kappa = _MAGNUS_COMMUTATOR_KAPPA_MAX
+    kE = _MAGNUS_EMPIRICAL_COLLISION_FACTOR
+    pair_cutoff_m2 = T / (kappa * _math.sqrt(kE * m_p1))
+    pair_cutoff_p2 = T / (kappa * _math.sqrt(kE * m_p2)) if include_phase2 else 0.0
+    return pair_cutoff_m2, pair_cutoff_p2
+
+
 def _second_order_magnus_term(errorgen_layers: list[_ErrorgenDict], identity: Optional[str],
                               truncation_threshold: float = 1e-14,
                               num_workers: Union[int, str, None] = None,
@@ -397,20 +497,22 @@ def _second_order_magnus_term(errorgen_layers: list[_ErrorgenDict], identity: Op
 
     n_q = len(identity)
     avg_terms = sum(len(l) for l in errorgen_layers) // max(1, len(errorgen_layers))
+    pair_cutoff_m2, _ = _magnus_pair_cutoffs(errorgen_layers, n_q, truncation_threshold, include_phase2=False)
 
     if workers == 1 or num_workers is None and pool is None or not _should_parallelize_magnus(len(errorgen_layers), avg_terms, num_workers=workers, n_qubits=n_q):
         # accumulate the second-order correction, (1/2)[A(t1), A(t2)] over all layer pairs sequentially
         second_order_comm_dict = {}
         for errorgen_layer_1, errorgen_layer_2 in errorgen_pairs:
             _accumulate_layer_pairwise_commutators(second_order_comm_dict, errorgen_layer_1, errorgen_layer_2, identity,
-                                                   addl_weight=0.5, truncation_threshold=truncation_threshold)
+                                                   addl_weight=0.5, pair_truncation_threshold=pair_cutoff_m2)
         return _truncated(second_order_comm_dict, truncation_threshold)
 
     # Parallel pairwise reduction across workers with dynamic capacity slicing and streaming reduction
     tasks, task_weights = _generate_balanced_magnus_pairs(
         errorgen_layers, workers, alpha=_LPT_ALPHA_PARAM, include_indices=False
     )
-    evaluator = _MagnusPairEvaluator(identity, truncation_threshold)
+    ipc_threshold = (truncation_threshold / len(tasks)) if (tasks and truncation_threshold > 0.0) else 0.0
+    evaluator = _MagnusPairEvaluator(identity, pair_cutoff_m2, ipc_threshold=ipc_threshold)
     second_order_str_dict = _parallel_pair_reduce(
         evaluator, tasks, _merge_string_dictionaries, num_workers=workers, pool=pool,
         prewarm_packages=EGPROP_PREWARM_PACKAGES, pair_weights=task_weights, dynamic=True
@@ -501,6 +603,8 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
     n_q = len(identity)
     avg_terms = sum(len(l) for l in errorgen_layers) // max(1, len(errorgen_layers))
     num_layers = len(errorgen_layers)
+    pair_cutoff_m2, pair_cutoff_p2 = _magnus_pair_cutoffs(errorgen_layers, n_q, truncation_threshold, include_phase2=True)
+    pair_cutoff_p1 = 2.0 * pair_cutoff_m2
 
     if workers == 1 or num_workers is None and pool is None or not _should_parallelize_magnus(num_layers, avg_terms, num_workers=workers, n_qubits=n_q):
         second_order_comm_dict = {}
@@ -514,7 +618,7 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
             for k in range(i):
                 pairwise_comm = {}
                 _accumulate_layer_pairwise_commutators(pairwise_comm, errorgen_layers[i], errorgen_layers[k], identity,
-                                                       truncation_threshold=truncation_threshold)
+                                                       pair_truncation_threshold=pair_cutoff_p1)
                 column = held_columns[k]
                 for lbl, rate in pairwise_comm.items():
                     row[lbl] = row.get(lbl, 0) + rate
@@ -524,7 +628,7 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
                 running_row_sum[lbl] = running_row_sum.get(lbl, 0) + (1/12)*rate
             _accumulate_layer_pairwise_commutators(third_order_comm_dict, errorgen_layers[i],
                                                    _truncated(running_row_sum, truncation_threshold), identity,
-                                                   truncation_threshold=truncation_threshold)
+                                                   pair_truncation_threshold=pair_cutoff_p2)
             # bring row_i up to the full weight of 1/6 for the later iterations.
             for lbl, rate in row.items():
                 running_row_sum[lbl] += (1/12)*rate
@@ -539,7 +643,7 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
                 running_column_sum[lbl] = running_column_sum.get(lbl, 0) - (1/12)*rate
             _accumulate_layer_pairwise_commutators(third_order_comm_dict, errorgen_layers[k],
                                                    _truncated(running_column_sum, truncation_threshold), identity,
-                                                   truncation_threshold=truncation_threshold)
+                                                   pair_truncation_threshold=pair_cutoff_p2)
             for lbl, rate in column.items():
                 running_column_sum[lbl] -= (1/12)*rate
             running_column_sum = _truncated(running_column_sum, truncation_threshold)
@@ -552,8 +656,8 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
         errorgen_layers, workers, alpha=_LPT_ALPHA_PARAM, include_indices=True
     )
 
-    p1_evaluator = _MagnusPhase1PairEvaluator(identity, truncation_threshold)
-    p2_evaluator = _MagnusPhase2Evaluator(identity, truncation_threshold)
+    p1_ipc_threshold = (2.0 * truncation_threshold / len(p1_tasks)) if (p1_tasks and truncation_threshold > 0.0) else 0.0
+    p1_evaluator = _MagnusPhase1PairEvaluator(identity, pair_cutoff_p1, ipc_threshold=p1_ipc_threshold)
 
     def _execute_magnus_phases(active_pool):
         p1_res = _parallel_pair_reduce(
@@ -565,43 +669,57 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
 
         rows = [{} for _ in range(num_layers)]
         held_columns = [{} for _ in range(num_layers)]
-        for (i, k), pw_dict in p1_res.items():
+        while p1_res:
+            (i, k), pw_dict = p1_res.popitem()
             r_i = rows[i]
             c_k = held_columns[k]
             for s_lbl, rate in pw_dict.items():
                 r_i[s_lbl] = r_i.get(s_lbl, 0.0) + rate
                 c_k[s_lbl] = c_k.get(s_lbl, 0.0) + rate
+        p1_res = None
 
         second_order_str = {}
-        for r in rows:
-            for s_lbl, rate in r.items():
-                second_order_str[s_lbl] = second_order_str.get(s_lbl, 0.0) + 0.5 * rate
 
         # Intermediate prefix row sums and suffix column sums
-        R = []
+        R = [None] * num_layers
+        if num_layers > 0:
+            rows[0] = None  # rows[0] is empty and R[0] is never used in outer_tasks
         running_row = {}
-        for i in range(num_layers):
+        for i in range(1, num_layers):
+            row_i = rows[i]
+            rows[i] = None
+            for s_lbl, rate in row_i.items():
+                second_order_str[s_lbl] = second_order_str.get(s_lbl, 0.0) + 0.5 * rate
             curr = running_row.copy()
-            for s_lbl, rate in rows[i].items():
+            for s_lbl, rate in row_i.items():
                 curr[s_lbl] = curr.get(s_lbl, 0.0) + (1/12) * rate
-            curr_trunc = {k: v for k, v in curr.items() if abs(v) > truncation_threshold}
-            R.append({_lse_from_string_rep(k, n_q): v for k, v in curr_trunc.items()})
-            for s_lbl, rate in rows[i].items():
-                running_row[s_lbl] = running_row.get(s_lbl, 0.0) + (1/6) * rate
-            running_row = {k: v for k, v in running_row.items() if abs(v) > truncation_threshold}
+            R[i] = {_lse_from_string_rep(k, n_q): v for k, v in curr.items() if abs(v) > truncation_threshold}
+            curr = None
+            if i + 1 < num_layers:
+                for s_lbl, rate in row_i.items():
+                    running_row[s_lbl] = running_row.get(s_lbl, 0.0) + (1/6) * rate
+                running_row = {k: v for k, v in running_row.items() if abs(v) > truncation_threshold}
+            row_i = None
+        rows = None
+        running_row = None
 
         C = []
         running_col = {}
         for k in range(num_layers - 2, -1, -1):
-            col = held_columns[k]
+            col = _truncated(held_columns[k], truncation_threshold)
+            held_columns[k] = None
             curr = running_col.copy()
             for s_lbl, rate in col.items():
                 curr[s_lbl] = curr.get(s_lbl, 0.0) - (1/12) * rate
-            curr_trunc = {k: v for k, v in curr.items() if abs(v) > truncation_threshold}
-            C.append((k, {_lse_from_string_rep(s, n_q): v for s, v in curr_trunc.items()}))
-            for s_lbl, rate in col.items():
-                running_col[s_lbl] = running_col.get(s_lbl, 0.0) - (1/6) * rate
-            running_col = {s: v for s, v in running_col.items() if abs(v) > truncation_threshold}
+            C.append((k, {_lse_from_string_rep(s, n_q): v for s, v in curr.items() if abs(v) > truncation_threshold}))
+            curr = None
+            if k > 0:
+                for s_lbl, rate in col.items():
+                    running_col[s_lbl] = running_col.get(s_lbl, 0.0) - (1/6) * rate
+                running_col = {s: v for s, v in running_col.items() if abs(v) > truncation_threshold}
+            col = None
+        held_columns = None
+        running_col = None
 
         # Phase 2: Outer commutator tasks with LPT bin-packing
         outer_tasks = []
@@ -609,14 +727,20 @@ def _second_and_third_order_magnus_terms(errorgen_layers: list[_ErrorgenDict], i
         for i in range(1, num_layers):
             outer_tasks.append((errorgen_layers[i], R[i], 1.0))
             outer_weights.append(len(errorgen_layers[i]) * len(R[i]))
+        R = None
         for k, c_k in C:
             outer_tasks.append((errorgen_layers[k], c_k, 1.0))
             outer_weights.append(len(errorgen_layers[k]) * len(c_k))
+        C = None
 
+        p2_ipc_threshold = (truncation_threshold / len(outer_tasks)) if (outer_tasks and truncation_threshold > 0.0) else 0.0
+        p2_evaluator = _MagnusPhase2Evaluator(identity, pair_cutoff_p2, ipc_threshold=p2_ipc_threshold)
         third_order_str = _parallel_pair_reduce(
             p2_evaluator, outer_tasks, _merge_string_dictionaries,
             pool=active_pool, pair_weights=outer_weights, dynamic=True
         )
+        outer_tasks = None
+        outer_weights = None
         if third_order_str is None:
             third_order_str = {}
 
@@ -699,7 +823,7 @@ def zassenhaus_formula(errorgen_groups: list[_ErrorgenDict], zassenhaus_order: L
 # define a helper function to do a layerwise commutator accumulating all of the pairwise terms into a single list.
 def _accumulate_layer_pairwise_commutators(target: dict[_LSE, complex], errorgen_layer_1: dict[_LSE, _Rate],
                                            errorgen_layer_2: dict[_LSE, _Rate], identity: Optional[str],
-                                           addl_weight: float = 1.0, truncation_threshold: float = 1e-14) -> None:
+                                           addl_weight: float = 1.0, pair_truncation_threshold: float = 0.0) -> None:
     """
     Add addl_weight * rate_1 * rate_2 * [e1, e2] to `target`, a dict of label -> rate, for every
     e1 in `errorgen_layer_1` and e2 in `errorgen_layer_2` (dicts of label -> rate). Terms are
@@ -708,6 +832,10 @@ def _accumulate_layer_pairwise_commutators(target: dict[_LSE, complex], errorgen
     term. `target` is not truncated; callers
     apply their threshold after all contributions are in. `identity` is the 'I'*n string
     (callers pass None only when `errorgen_layer_1` is empty, in which case nothing is computed).
+
+    When `pair_truncation_threshold > 0.0`, pairs with `abs(addl_weight * rate_1 * rate_2) < pair_truncation_threshold`
+    are skipped prior to calling `error_generator_commutator`; by default (`0.0`), all
+    overlapping-support pairs are evaluated exactly.
 
     Pairs of labels with disjoint supports act on different tensor factors and so commute
     exactly; they are skipped here, before calling `error_generator_commutator` (which does
@@ -728,7 +856,7 @@ def _accumulate_layer_pairwise_commutators(target: dict[_LSE, complex], errorgen
                 continue
             weight = addl_weight*error1_val*error2_val
             # avoid computing commutators which will be effectively zero.
-            if abs(weight) < truncation_threshold:
+            if pair_truncation_threshold > 0.0 and abs(weight) < pair_truncation_threshold:
                 continue
             for lbl, rate in error_generator_commutator(error1, error2, weight=weight, identity=identity):
                 target[lbl] = get(lbl, 0) + rate

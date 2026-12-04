@@ -54,3 +54,17 @@ Any `--out`/compare path ending in `.gz` is gzip-(de)compressed transparently (d
     # Or regenerate the committed baseline itself (after a reviewed corpus change):
     python test/performance/circuit_corpus.py generate \
         --out test/performance/circuit_corpus_baseline.jsonl.gz --size full
+
+## Magnus collision-multiplicity calibration
+
+`magnus_collision_multiplicity_calibration.py` measures the collision multiplicity that sets the
+Magnus pair pre-filter cutoffs in `pygsti/tools/errorgenpropagation/expansions.py`
+(`_magnus_pair_cutoffs`: `T / (4 * sqrt(K_emp * M))`, with `K_emp = 2.472`). It is self-contained
+(only `pygsti`, `numpy`, and the standard library) and documents the derivation in its docstring.
+Quick smoke check (reproduces `K_emp = 2.472` from the 16q, depth-2 case):
+
+    python test/performance/magnus_collision_multiplicity_calibration.py --mode quick
+
+Use `--mode standard` (default) or `--mode full` for the complete suites, `--workers N` to parallelize
+the 100-qubit counts, `--verify-accuracy` for the exact-versus-scaled-cutoff check, and `--json OUT.json`
+to save the records.

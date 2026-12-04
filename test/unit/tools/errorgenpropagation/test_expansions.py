@@ -22,6 +22,7 @@ from .errgenprop_test_utils import (
     _all_sector_rate_subset,
     sample_error_rates_dict,
     _dense_zassenhaus_generators_analytic,
+    parallel_path_exercised,
 )
 
 
@@ -309,7 +310,7 @@ class ErrgenExpansionsTester(BaseCase):
 
         def commutator(layer_1, layer_2, weight=1.0):
             out = {}
-            _eprop.expansions._accumulate_layer_pairwise_commutators(out, layer_1, layer_2, identity, addl_weight=weight, truncation_threshold=0)
+            _eprop.expansions._accumulate_layer_pairwise_commutators(out, layer_1, layer_2, identity, addl_weight=weight)
             return out
 
         def add(target, source, scale=1.0):
@@ -407,3 +408,65 @@ class ErrgenExpansionsTester(BaseCase):
         numerical = _eprop.error_generator_taylor_expansion_numerical(self.propagated_errorgen_layer, self.error_propagator, order=2)
         analytic = self.error_propagator.errorgen_layer_dict_to_errorgen(total, 'pp')
         self.assertLess(np.linalg.norm(numerical - analytic), 1e-12)
+
+    def test_magnus_pair_cutoff_and_parallel_ipc_consistency(self):
+        # (a) _accumulate_layer_pairwise_commutators defaults to exact pair_truncation_threshold=0.0
+        #     so sub-1e-14 weights are retained unless an explicit pair_truncation_threshold is given.
+        x_lbl = _LSE.cast(('H', ('X',)))
+        y_lbl = _LSE.cast(('H', ('Y',)))
+        z_lbl = _LSE.cast(('H', ('Z',)))
+        out_exact = {}
+        _eprop.expansions._accumulate_layer_pairwise_commutators(out_exact, {x_lbl: 1e-8}, {y_lbl: 1e-8}, 'I')
+        self.assertIn(z_lbl, out_exact)
+        self.assertAlmostEqual(out_exact[z_lbl], 2e-16, places=24)
+
+        out_filtered = {}
+        _eprop.expansions._accumulate_layer_pairwise_commutators(
+            out_filtered, {x_lbl: 1e-8}, {y_lbl: 1e-8}, 'I', pair_truncation_threshold=1e-14
+        )
+        self.assertEqual(out_filtered, {})
+
+        # (b) M3 Phase 1 uses 2.0 * pair_cutoff_m2 so M3's Omega_2 agrees with M2's Omega_2.
+        layers = self.error_propagator.propagate_errorgens(self.circuit)
+        threshold = 1e-8
+        cutoff_m2, cutoff_p2 = _eprop.expansions._magnus_pair_cutoffs(layers, 4, threshold, include_phase2=True)
+        self.assertGreater(cutoff_m2, 0.0)
+        self.assertGreater(cutoff_p2, 0.0)
+
+        seen_cutoffs = []
+        orig_accum = _eprop.expansions._accumulate_layer_pairwise_commutators
+
+        def spy_accum(*args, **kwargs):
+            seen_cutoffs.append(kwargs.get('pair_truncation_threshold'))
+            return orig_accum(*args, **kwargs)
+
+        with mock.patch.object(_eprop.expansions, '_accumulate_layer_pairwise_commutators', side_effect=spy_accum):
+            om2_m3, _ = _eprop.expansions._second_and_third_order_magnus_terms(
+                layers, 'IIII', truncation_threshold=threshold, num_workers=1
+            )
+        om2_m2 = _eprop.expansions._second_order_magnus_term(
+            layers, 'IIII', truncation_threshold=threshold, num_workers=1
+        )
+        expected_cutoffs = []
+        for i in range(len(layers)):
+            expected_cutoffs.extend([2.0 * cutoff_m2] * i)
+            expected_cutoffs.append(cutoff_p2)
+        expected_cutoffs.extend([cutoff_p2] * (len(layers) - 1))
+        self.assertEqual(seen_cutoffs, expected_cutoffs)
+        self.assertEqual(set(om2_m2), set(om2_m3))
+        for lbl in om2_m2:
+            self.assertAlmostEqual(om2_m2[lbl], om2_m3[lbl], places=15)
+
+        # (c) Parallel Magnus (num_workers=2) exercises ipc_threshold cleanly and stays within <= T
+        #     of serial on both M2 and M3.
+        seq_m2 = _eprop.magnus_expansion(layers, magnus_order=2, truncation_threshold=threshold, num_workers=1)
+        with parallel_path_exercised(self, ['magnus'], ['_MagnusPairEvaluator']):
+            par_m2 = _eprop.magnus_expansion(layers, magnus_order=2, truncation_threshold=threshold, num_workers=2)
+        for lbl in set(seq_m2) | set(par_m2):
+            self.assertLessEqual(abs(seq_m2.get(lbl, 0.0) - par_m2.get(lbl, 0.0)), threshold)
+
+        seq_m3 = _eprop.magnus_expansion(layers, magnus_order=3, truncation_threshold=threshold, num_workers=1)
+        with parallel_path_exercised(self, ['magnus'], ['_MagnusPhase1PairEvaluator', '_MagnusPhase2Evaluator']):
+            par_m3 = _eprop.magnus_expansion(layers, magnus_order=3, truncation_threshold=threshold, num_workers=2)
+        for lbl in set(seq_m3) | set(par_m3):
+            self.assertLessEqual(abs(seq_m3.get(lbl, 0.0) - par_m3.get(lbl, 0.0)), threshold)
