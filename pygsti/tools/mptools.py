@@ -981,12 +981,13 @@ def warn_if_insufficient_memory(
     if available_bytes is None:
         available_bytes = get_available_system_memory()
 
-    if available_bytes is None and warn_if_failed:
-        msg = (
-            "Unable to resolve available system memory. Cannot determine whether or not operation"
-            + " can be successfully performed within memory budget."
-        )
-        _warnings.warn(msg, _InsufficientMemoryWarning, stacklevel=2)
+    if available_bytes is None:
+        if warn_if_failed:
+            msg = (
+                "Unable to resolve available system memory. Cannot determine whether or not operation"
+                + " can be successfully performed within memory budget."
+            )
+            _warnings.warn(msg, _InsufficientMemoryWarning, stacklevel=2)
     elif estimated_bytes > available_bytes:
         msg = (
             f"Estimated peak memory footprint ({estimated_bytes / (1024**3):.2f} GB) for "
