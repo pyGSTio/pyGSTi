@@ -123,6 +123,7 @@ class ErrgenAlgebraTester(BaseCase):
         errorgen_lbl_matrix_dict_2Q = {lbl: mat for lbl, mat in zip(errorgen_lbls_2Q, complete_errorgen_basis_2Q.elemgen_matrices)}
         
         #augment testing with random selection of 3Q labels (some commutation relations for C and A terms require a minimum of 3 qubits).
+        # lack of seeding intentional
         errorgen_lbls_3Q, errorgen_mats_3Q = select_random_items_from_multiple_lists([complete_errorgen_basis_3Q.labels, complete_errorgen_basis_3Q.elemgen_matrices], 50)
         errorgen_lbl_matrix_dict_3Q = {lbl: mat for lbl, mat in zip(errorgen_lbls_3Q, errorgen_mats_3Q)}
             
@@ -252,6 +253,7 @@ class ErrgenAlgebraTester(BaseCase):
             stim_labels = [_LSE.cast(lbl) for lbl in labels]
             paulis = sorted({lbl.basis_element_labels[0] for lbl in basis.labels if lbl.errorgen_type == 'S'})
             if num_qubits == 3:
+                # lack of seeding intentional
                 paulis = random.Random().sample(paulis, 12)
             for pauli_str in paulis:
                 pauli = stim.PauliString(pauli_str)
@@ -342,6 +344,7 @@ class ErrgenAlgebraTester(BaseCase):
     def test_error_generator_pauli_action(self):
         egbasis_HS = CompleteElementaryErrorgenBasis('PP', QubitSpace(3), default_label_type='local', elementary_errorgen_types=('H','S'))
         egbasis_CA = CompleteElementaryErrorgenBasis('PP', QubitSpace(3), default_label_type='local', elementary_errorgen_types=('C','A'))
+        #lack of seeding intentional
         rng = np.random.default_rng()
         paulis = np.fromiter(stim.PauliString.iter_all(3), dtype=object)
         random_paulis = rng.choice(paulis, size=10, replace=False)
