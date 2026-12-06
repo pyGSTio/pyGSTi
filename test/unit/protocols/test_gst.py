@@ -11,6 +11,7 @@ from pygsti.protocols import gst
 from pygsti.protocols.estimate import Estimate
 from pygsti.protocols.protocol import ProtocolData, Protocol
 from pygsti.protocols.gst import GSTGaugeOptSuite
+from pygsti.protocols.modeltest import ModelTestCheckpoint
 from pygsti.tools import two_delta_logl
 from pygsti.tools.edesigntools import CallableReducer, CircuitSelection
 from ..util import BaseCase
@@ -502,6 +503,45 @@ class GSTObjFnBuildersTester(BaseCase):
         self.assertEqual(builders.iteration_builders[0].cls_to_build, FreqWeightedChi2Function)
 
 
+class CheckpointReprTester(BaseCase):
+    """
+    Tests that the checkpoint classes report their state rather than a default repr.
+    """
+
+    def test_gatesettomography_checkpoint_repr(self):
+        ckt_list = smq1Q_XYI.create_gst_experiment_design(max_max_length=1).circuit_lists[0]
+        checkpoint = gst.GateSetTomographyCheckpoint(mdl_list=[smq1Q_XYI.target_model()],
+                                                     last_completed_iter=3,
+                                                     last_completed_circuit_list=ckt_list,
+                                                     name='GateSetTomography')
+        self.assertEqual(repr(checkpoint),
+                         "GateSetTomographyCheckpoint(name='GateSetTomography', last_completed_iter=3, "
+                         + "num_models=1, num_circuits_last_iter=%d)" % len(ckt_list))
+
+    def test_modeltest_checkpoint_repr(self):
+        checkpoint = ModelTestCheckpoint(last_completed_iter=1, objfn_vals=[10.0, 12.0], name='ModelTest')
+        self.assertEqual(repr(checkpoint),
+                         "ModelTestCheckpoint(name='ModelTest', last_completed_iter=1, "
+                         + "num_circuits_last_iter=0, num_objfn_vals=2)")
+
+    def test_standardgst_checkpoint_repr(self):
+        modes = ['full TP', 'CPTPLND', 'Target']
+        children = {'CPTPLND': gst.GateSetTomographyCheckpoint(last_completed_iter=2, name='CPTPLND'),
+                    'Target': ModelTestCheckpoint(last_completed_iter=-1, name='Target'),
+                    'full TP': gst.GateSetTomographyCheckpoint(last_completed_iter=5, name='full TP')}
+        checkpoint = gst.StandardGSTCheckpoint(modes, children, name='StandardGST')
+        #the modes, not the insertion order of children, set the order of the reported iterations
+        self.assertEqual(repr(checkpoint),
+                         "StandardGSTCheckpoint(name='StandardGST', "
+                         + "modes=['full TP', 'CPTPLND', 'Target'], "
+                         + "last_completed_iter_by_mode={'full TP': 5, 'CPTPLND': 2, 'Target': -1})")
+
+    def test_checkpoint_reprs_carry_no_addresses(self):
+        checkpoints = [gst.GateSetTomographyCheckpoint(), gst.StandardGSTCheckpoint(), ModelTestCheckpoint()]
+        for checkpoint in checkpoints:
+            self.assertNotIn('0x', repr(checkpoint))
+
+
 class BaseProtocolData(object):
 
     @classmethod
@@ -512,6 +552,37 @@ class BaseProtocolData(object):
 
         ds = simulate_data(cls.mdl_datagen, cls.gst_design.all_circuits_needing_data, 1000, sample_error='none')
         cls.gst_data = ProtocolData(cls.gst_design, ds)
+
+
+class RecordingOptimizer(SimplerLMOptimizer):
+    """Appends its `label` to `RecordingOptimizer.calls`, a list shared by all copies, on each `run`."""
+    calls = []
+
+    def __init__(self, label=None, **kwargs):
+        super().__init__(**kwargs)
+        self.label = label
+
+    def run(self, objective, profiler, printer):
+        RecordingOptimizer.calls.append(self.label)
+        return super().run(objective, profiler, printer)
+
+
+def test_validate_and_extend_optimizers():
+    opt = RecordingOptimizer('a')
+    out = gst._validate_and_extend_optimizers(opt, 3)
+    assert len(out) == 3
+    assert all(isinstance(o, RecordingOptimizer) and o.label == 'a' and o is not opt for o in out)
+
+    out = gst._validate_and_extend_optimizers([{'maxiter': 7}], 2)
+    assert [type(o) for o in out] == [SimplerLMOptimizer] * 2 and [o.maxiter for o in out] == [7, 7]
+
+    out = gst._validate_and_extend_optimizers([{'maxiter': 1}, None], 2)
+    assert [o.maxiter for o in out] == [1, SimplerLMOptimizer().maxiter]
+
+    with pytest.raises(ValueError):
+        gst._validate_and_extend_optimizers([{}, {}], 3)
+    with pytest.raises(ValueError):
+        gst._validate_and_extend_optimizers('not an optimizer', 2)
 
 
 class MapForwardSimulatorWrapper(MapForwardSimulator):
@@ -568,6 +639,25 @@ class GateSetTomographyTester(BaseProtocolData):
         assert _np.allclose(mdl_result3.to_vector() , mdl_result1.to_vector())
         assert _np.allclose(mdl_result4.to_vector() , mdl_result1.to_vector())
         
+
+    def test_run_uses_given_optimizers(self):
+        self.setUpClass()
+        n = len(self.gst_data.edesign.circuit_lists)
+        proto = gst.GateSetTomography(smq1Q_XYI.target_model("CPTPLND"), None, name="testGST",
+                                      optimizer=RecordingOptimizer('constructor'))
+        calls = RecordingOptimizer.calls
+
+        calls.clear()
+        proto.run(self.gst_data, disable_checkpointing=True)
+        assert set(calls) == {'constructor'}
+
+        calls.clear()
+        proto.run(self.gst_data, disable_checkpointing=True, optimizers=RecordingOptimizer('single'))
+        assert set(calls) == {'single'}
+
+        calls.clear()
+        proto.run(self.gst_data, disable_checkpointing=True, optimizers=[RecordingOptimizer(i) for i in range(n)])
+        assert sorted(set(calls)) == list(range(n)) and calls == sorted(calls)  # one per iteration, in order
 
     def test_run_custom_sim(self, capfd: pytest.LogCaptureFixture):
         self.setUpClass()
@@ -695,6 +785,14 @@ class StandardGSTTester(BaseProtocolData):
                 assert isinstance(model.sim, MapForwardSimulatorWrapper)
         pass
     
+    def test_run_uses_given_optimizers(self):
+        self.setUpClass()
+        proto = gst.StandardGST(modes=["full TP", "CPTPLND"], gaugeopt_suite=None,
+                                optimizer=RecordingOptimizer('constructor'))
+        RecordingOptimizer.calls.clear()
+        proto.run(self.gst_data, disable_checkpointing=True, optimizers=RecordingOptimizer('single'))
+        assert set(RecordingOptimizer.calls) == {'single'}
+
     def test_optimizer_list_run(self):
         self.setUpClass()
     

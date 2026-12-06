@@ -220,7 +220,7 @@ class DefaultOutputIsStableTester(BaseCase):
         'one_patch':
             '122cb38a0e3bc5ea97c6723634c117ea651523605947eede2ee30f9c825cb145',
         'two_same_shape_patches':
-            '9007108ae3377766df08406bb2ca04b77cdc00204d288e7427abd04622661f5c',
+            '51abeb7319c46931497149055e3d5774dabe7039f59e0ae2bea48064bba2bc87',
         'mixed_shape_patches':
             'efd013af0b64e8fb4cbd0fd9fb86b20774b6d4a92e4372d53e0279a2fe259e0e',
     }
@@ -276,8 +276,8 @@ class MultiplePatchesSameShapeTester(BaseCase):
     def test_patch1_is_exactly_patch0_relabeled(self):
         # The sharing contract in full: patch 1 is not merely "similar" to patch
         # 0, it is patch 0 pushed through the patch-0 -> patch-1 line mapper,
-        # circuit for circuit and slot for slot. This is what
-        # share_same_shape_schedules=False switches off.
+        # circuit for circuit and slot for slot, with its lines put back in vertex
+        # order. This is what share_same_shape_schedules=False switches off.
         vertices = [0, 1, 2]
         patch_infos = build_patch_infos(vertices, {0: [(0, 1)], 1: [(1, 2)]})
         mapper = make_line_mapper(
@@ -288,7 +288,25 @@ class MultiplePatchesSameShapeTester(BaseCase):
         patch0_circuits, patch1_circuits = self._run()
         self.assertEqual(len(patch0_circuits), len(patch1_circuits))
         for c0, c1 in zip(patch0_circuits, patch1_circuits):
-            self.assertEqual(c0.map_state_space_labels(mapper), c1)
+            self.assertEqual(c0.map_state_space_labels(mapper).reorder_lines(vertices), c1)
+
+
+class LineOrderTester(BaseCase):
+    """Every stitched circuit has the vertices as its line labels, in vertex order."""
+
+    def test_line_labels_follow_vertex_order(self):
+        cases = {
+            'same-shape patches': ([0, 1, 2], {0: [(0, 1)], 1: [(1, 2)], 2: [(2, 0)]}),
+            'vertices not sorted': ([5, 3, 4, 0, 2, 1], {0: [(5, 3), (4, 0)], 1: [(3, 4), (0, 2)]}),
+            'mixed-shape patches': ([0, 1, 2, 3, 4, 5], {0: [(0, 1), (2, 3)], 1: [(1, 2)]}),
+        }
+        for name, (vertices, color_patches) in cases.items():
+            for share in (True, False):
+                with self.subTest(case=name, share_same_shape_schedules=share):
+                    circuit_lists = _stitch((3, 5), (3, 5), vertices, color_patches, seed=1,
+                                            share_same_shape_schedules=share)
+                    orders = {c.line_labels for L in circuit_lists for c in L}
+                    self.assertEqual(orders, {tuple(vertices)})
 
 
 class IndependentSchedulesTester(BaseCase):
@@ -312,7 +330,7 @@ class IndependentSchedulesTester(BaseCase):
         )
         patch0, patch1 = self._patch_chunks(self._run(share=False)[0])
         self.assertTrue(
-            any(c0.map_state_space_labels(mapper) != c1
+            any(c0.map_state_space_labels(mapper).reorder_lines(self.VERTICES) != c1
                 for c0, c1 in zip(patch0, patch1)),
             "share_same_shape_schedules=False still produced patch 1 as an "
             "exact relabelling of patch 0, i.e. the schedules were shared."
@@ -575,6 +593,58 @@ class MakeSimultaneousGSTDesignTester(_SGSTFixture, BaseCase):
         other = make_simultaneous_gst_design(self.pspec, self.oneq, self.twoq, seed=7)
         self.assertEqual(other.color_patches, self.design.color_patches)
         self.assertNotEqual(other.circuit_lists, self.design.circuit_lists)
+
+
+def _grid_2x3_pspec():
+    """A 2x3 grid processor spec: not a canonical topology, bipartite, max degree 3."""
+    edges = [(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5)]
+    oneq_locations = [(q,) for q in range(6)]
+    availability = {'Gi': oneq_locations, 'Gxpi2': oneq_locations, 'Gypi2': oneq_locations,
+                    'Gcnot': edges, 'Gii': edges}
+    pspec = QubitProcessorSpec(
+        6, gate_names=['Gi', 'Gxpi2', 'Gypi2', 'Gcnot', 'Gii'],
+        nonstd_gate_unitaries={'Gii': np.eye(4)},
+        availability=availability, qubit_labels=tuple(range(6)))
+    return pspec, edges
+
+
+class EmptyColorPatchTester(BaseCase):
+    """An empty color class must not become a patch of circuits that test no edge (#938)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.pspec, cls.edges = _grid_2x3_pspec()
+        cls.oneq, cls.twoq = _make_designs()
+
+    def test_make_simultaneous_gst_design_uses_max_degree_patches(self):
+        # 'auto' used to return the Vizing palette's deg+1 colors with one left empty here.
+        for seed in range(4):
+            design = make_simultaneous_gst_design(self.pspec, self.oneq, self.twoq, seed=seed)
+            self.assertEqual(len(design.color_patches), 3, msg=f"seed={seed}")
+            self.assertTrue(all(design.color_patches.values()), msg=f"seed={seed}")
+
+    def test_user_supplied_empty_patch_is_dropped_with_a_warning(self):
+        coloring = {0: [(4, 5), (0, 3), (1, 2)], 1: [(0, 1), (3, 4), (2, 5)], 2: [(1, 4)]}
+        expected = SimultaneousGSTDesign(self.pspec, self.oneq, self.twoq, coloring, seed=0)
+        with self.assertWarnsRegex(UserWarning, "empty color classes \\[3\\]"):
+            design = SimultaneousGSTDesign(
+                self.pspec, self.oneq, self.twoq, {**coloring, 3: []}, seed=0)
+        self.assertEqual(design.color_patches, coloring)
+        self.assertEqual(design.circuit_lists, expected.circuit_lists)
+
+    def test_device_without_edges_keeps_one_empty_patch(self):
+        oneq_locations = [(q,) for q in range(3)]
+        pspec = QubitProcessorSpec(
+            3, gate_names=['Gi', 'Gxpi2', 'Gypi2', 'Gcnot'],
+            availability={'Gi': oneq_locations, 'Gxpi2': oneq_locations,
+                          'Gypi2': oneq_locations, 'Gcnot': []},
+            qubit_labels=(0, 1, 2))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            design = make_simultaneous_gst_design(pspec, self.oneq, self.twoq, seed=0)
+        self.assertEqual(design.color_patches, {0: []})
+        self.assertGreater(len(design.all_circuits_needing_data), 0)
 
 
 class HelperRejectsMalformedInputTester(_SGSTFixture, BaseCase):

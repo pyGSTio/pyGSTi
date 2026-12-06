@@ -55,8 +55,6 @@ from pygsti.tools.edesigntools import CircuitSelection as _CircuitSelection
 from pygsti.tools.edesigntools import DesignReducer as _DesignReducer
 from pygsti.circuits import Circuit
 from pygsti.forwardsims import ForwardSimulator
-from pygsti.optimize.simplerlm import SimplerLMOptimizer as _SimplerLMOptimizer
-from pygsti.optimize.customlm import CustomLMOptimizer as _CustomLMOptimizer
 
 ObjectiveType = _objfns.ObjectiveFunctionBuilder.ObjectiveType
 
@@ -1360,6 +1358,20 @@ class GSTGaugeOptSuite(_NicelySerializable):
         return cls(state['gaugeopt_suite_names'], gaugeopt_argument_dicts, gaugeopt_target)
 
 
+def _release_comm_bound_stores(results, resource_alloc):
+    """
+    Detach `results`' estimates from `resource_alloc`'s communicator, if it has more than one rank.
+
+    Call on every rank at the end of a protocol's `run`; see
+    :meth:`Estimate._release_comm_bound_stores`. A serial run keeps its stores for reuse.
+    """
+    comm = resource_alloc.comm
+    if comm is None or comm.Get_size() == 1:
+        return
+    for estimate in results.estimates.values():
+        estimate._release_comm_bound_stores()
+
+
 class GateSetTomography(_proto.Protocol):
     """
     The core gate set tomography protocol, which optimizes a parameterized model to (best) fit a data set.
@@ -1518,7 +1530,7 @@ class GateSetTomography(_proto.Protocol):
         if optimizers is None:
             optimizers = [self.optimizer]*len(circuit_lists)
         else:
-            optimizers = _validate_and_extend_optimizers(self.optimizer, len(circuit_lists), mdl_start)
+            optimizers = _validate_and_extend_optimizers(optimizers, len(circuit_lists))
 
         if disable_checkpointing:
             seed_model = mdl_start.copy()
@@ -1660,7 +1672,8 @@ class GateSetTomography(_proto.Protocol):
             #generation looks at to determine the names of the gauge optimized models).
             #Set the value to None as a placeholder.
             ret.estimates[self.name].goparameters['trivial_gauge_opt'] = None
-        
+
+        _release_comm_bound_stores(ret, resource_alloc)
         return ret
 
 
@@ -1839,6 +1852,7 @@ class LinearGateSetTomography(_proto.Protocol):
             #Set the value to None as a placeholder.
             ret.estimates[self.name].goparameters['trivial_gauge_opt'] = None
 
+        _release_comm_bound_stores(ret, resource_alloc)
         return ret
 
 
@@ -2601,7 +2615,7 @@ def _compute_1d_reference_values(target_model: _ExplicitOpModel, gopped_models: 
 
             # Get basis for this operation.
             op_basis = basis # start with the model's basis
-            if (basis.dim != X.shape[0] and isinstance(basis, _tools.TensorProdBasis)
+            if (basis.dim != X.shape[0] and isinstance(basis, _baseobjs.TensorProdBasis)
                 and basis.component_bases[0].dim == X.shape[0]):
                 # use first component of a TensorProdBasis if a smaller dim is needed and matches.
                 op_basis = basis.component_bases[0]
@@ -2725,54 +2739,41 @@ def _compute_robust_scaling(scale_typ, objfn_cache, mdc_objfn):
 
     return circuit_weights  # contains *global* circuits as keys
 
-def _validate_and_extend_optimizers(optimizers: Union[_CustomLMOptimizer, _SimplerLMOptimizer,dict, list[_CustomLMOptimizer],list[_SimplerLMOptimizer], list[dict]], size, model: _Model) -> Union[list[_CustomLMOptimizer], list[_SimplerLMOptimizer]]:
+def _validate_and_extend_optimizers(optimizers: Union[_opt.Optimizer, dict, list[_opt.Optimizer], list[dict]],
+                                    size: int) -> list[_opt.Optimizer]:
     """
     GST allows for the user to provide a single optimizer,
     or a list of optimizers to be used in every different
     GST iteration. This function validates the optimizer
-    provided is an acceptable format, and if it is a single
-    optimizer, it generates a list of "size" copies of it.
+    provided is an acceptable format, and returns a list
+    of `size` optimizers, one per GST iteration.
 
     Parameters
     ----------
     optimizers: Union[_Optimizer, dict, list[_Optimizer], list[dict]]
         Either a single optimizer or the settings to create an optimizer to be used in all GST iterations
         or a list of optimizers or settings to create optimizers to be used in each different
-        GST iteration
+        GST iteration.  A list must have length 1 or `size`.
 
     size: int
         The number of GST iterations. This is equal to the length of circuit_lists to be considered
         for GST.
 
-    model: _Model
-        The starting model used within a GST run
-
     Returns
     -------
     optimizers: list[_Optimizer]
+        Copies of the given optimizers (so the caller's objects are not modified), with any
+        dictionaries cast to :class:`SimplerLMOptimizer`.
     """
-    if isinstance(optimizers, (_opt.Optimizer, dict)):    
-        optimizers = [optimizers]*size
-    if isinstance(optimizers, list):
-        if len(optimizers) == 1:
-            optimizers = optimizers*size
-    else:
-        if not isinstance(optimizers, (list, dict)):
-            raise ValueError(f'Invalid argument for optimizers of type {type(optimizers)}, supported types are list, Optimizer')
-        temp_optimizers = []
-        for optimizer in optimizers:
-            if isinstance(optimizer, _SimplerLMOptimizer) or isinstance(optimizer, _CustomLMOptimizer):
-                temp_optimizer = _copy.deepcopy(optimizer)  # don't mess with caller's optimizer
+    optimizers = _alg.validate_and_extend_optimizer(optimizers, size)
+    validated = []
+    for opt in optimizers:
+        opt = _copy.deepcopy(opt)  # don't modify the caller's optimizer
+        if not isinstance(opt, _opt.Optimizer):
+            opt = _opt.SimplerLMOptimizer.cast(opt)
+        validated.append(opt)
+    return validated
 
-            else:
-                if optimizer is None:
-                    temp_optimizer = {}
-                else:
-                    temp_optimizer = _copy.deepcopy(optimizer)  # don't mess with caller's optimizer
-                temp_optimizers.append(_opt.SimplerLMOptimizer.cast(temp_optimizer))
-        optimizers = temp_optimizers
-    return optimizers
-    
 def _compute_wildcard_budget(objfn_cache, mdc_objfn, parameters, badfit_options, verbosity):
     """
     Create a wildcard budget for a model estimate.
@@ -3633,6 +3634,12 @@ class GateSetTomographyCheckpoint(_proto.ProtocolCheckpoint):
         name = state['name']
         return cls(mdl_list, last_completed_iter, last_completed_circuit_list, 
                    final_objfn, name)
+
+    def _repr_fields(self):
+        return super()._repr_fields() + \
+               [('last_completed_iter', str(self.last_completed_iter)),
+                ('num_models', str(len(self.mdl_list))),
+                ('num_circuits_last_iter', str(len(self.last_completed_circuit_list)))]
     
 
 class StandardGSTCheckpoint(_proto.ProtocolCheckpoint):
@@ -3718,6 +3725,15 @@ class StandardGSTCheckpoint(_proto.ProtocolCheckpoint):
         for mode in modes:
             ret.children[mode].parent = ret
         return ret
+
+    def _repr_fields(self):
+        #iterate over modes (rather than the children dict) so the ordering is deterministic
+        modes = self.modes if self.modes is not None else sorted(self.children.keys())
+        child_iters = {mode: getattr(self.children[mode], 'last_completed_iter', None)
+                       for mode in modes if mode in self.children}
+        return super()._repr_fields() + \
+               [('modes', repr(modes)),
+                ('last_completed_iter_by_mode', repr(child_iters))]
 
 
 GSTDesign = GateSetTomographyDesign

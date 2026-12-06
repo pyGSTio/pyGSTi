@@ -39,6 +39,7 @@ If you internalize that triad and the Protocol-on-top picture, the rest of the s
 | [07-tools-library.md](agent-docs/07-tools-library.md) | `tools` | reach for a basis transform, channel conversion, MPI helper, or other utility |
 | [08-domain-plugins.md](agent-docs/08-domain-plugins.md) | `extras`, `errorgenpropagation` | work on RB / RPE / drift / error-generator propagation |
 | [known-debt.md](agent-docs/known-debt.md) | — | the area you're touching has a known smell or in-flight redesign |
+| [termsim-expiry-guide.md](agent-docs/termsim-expiry-guide.md) | — | you are expiring the 0.11 `TermForwardSimulator` deprecation (removal in 0.12); delete this doc when that is done |
 | [META.md](agent-docs/META.md) | — | you've been asked to **update these docs** — the correctness bar, the invariants that break silently, and the link checker |
 
 Files are numbered for stable referencing only — not as a recommended reading order.
@@ -83,6 +84,6 @@ When editing code in these areas, check the import guard rather than assuming th
 
 ## What's not in here
 
-- **User-facing usage docs** for pyGSTi as a library: see the jupyter-book at [docs/markdown/](docs/markdown/). Notebooks under `docs/markdown/gst/`, `docs/markdown/objects/`, `docs/markdown/reporting/`, `docs/markdown/examples/`, and friends are the canonical tutorials.
+- **User-facing usage docs** for pyGSTi as a library: see the jupyter-book at [docs/markdown/](docs/markdown/). Its folders mirror the site's parts -- `docs/markdown/start/`, `guides/`, `models/`, `core/` and `reference/` -- and the notebooks there are the canonical tutorials.
 - **In-flight project state and active threads**: see [sandialabs/pyGSTi](https://github.com/sandialabs/pyGSTi/issues) on GitHub.
 - **Code conventions, build/test environment, lint rules**: see the repository's `README.md`, `CONTRIBUTING.md`, and `pyproject.toml`.

@@ -36,6 +36,7 @@ class Evotype(object):
         'composed': 'OpRepComposed',
         'embedded': 'OpRepEmbedded',
         'experrorgen': 'OpRepExpErrorgen',
+        'identitypluserrorgen': 'OpRepIdentityPlusErrorgen',
         'stochastic': 'OpRepStochastic',
         'sum': 'OpRepSum',
         'clifford': 'OpRepClifford',
@@ -51,6 +52,7 @@ class Evotype(object):
         'computational effect': 'EffectRepComputational',
         'tensorproduct effect': 'EffectRepTensorProduct',
         'composed effect': 'EffectRepComposed',
+        # term reps: used only by the deprecated TermForwardSimulator machinery (remove in 0.12, see #916)
         'term': 'TermRep',
         'direct term': 'TermDirectRep'
     }
@@ -93,7 +95,11 @@ class Evotype(object):
             else:
                 if not isinstance(state_space, _StateSpace):
                     raise ValueError('state_space must be a StateSpace object.')
-                default_prefer_dense_reps = False if state_space.dim > 64 else True #HARDCODED
+                # The pure-Python structured reps of densitymx_slow cost more per call than a dense
+                # matvec up to 4 qubits (dim 256), so it keeps dense reps that far. HARDCODED
+                name = cls.default_evotype if obj == "default" else str(obj)
+                max_dense_dim = 256 if name == 'densitymx_slow' else 64
+                default_prefer_dense_reps = state_space.dim <= max_dense_dim
 
         if obj == "default":
             return Evotype(cls.default_evotype, default_prefer_dense_reps)
@@ -216,9 +222,16 @@ class Evotype(object):
     def create_computational_povm_rep(self, nqubits, qubit_filter):
         return self.module.ComputationalPOVMRep(nqubits, qubit_filter)
 
-    # TERM REPS
+    # TERM REPS (used only by the deprecated TermForwardSimulator machinery; remove in 0.12, see #916)
     def create_term_rep(self, coeff, mag, logmag, pre_state, post_state,
                         pre_effect, post_effect, pre_ops, post_ops):
+        """
+        Create a rank-1 term representation (with a polynomial coefficient).
+
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
+        """
         try:  # see if module implements its own term rep, otherwise use "stock" version
             return self.module.TermRep(coeff, mag, logmag, pre_state, post_state,
                                        pre_effect, post_effect, pre_ops, post_ops)
@@ -228,6 +241,13 @@ class Evotype(object):
 
     def create_direct_term_rep(self, coeff, mag, logmag, pre_state, post_state,
                                pre_effect, post_effect, pre_ops, post_ops):
+        """
+        Create a rank-1 term representation with a numerical ("direct") coefficient.
+
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
+        """
         try:  # see if module implements its own term rep, otherwise use "stock" version
             return self.module.TermDirectRep(coeff, mag, logmag, pre_state, post_state,
                                              pre_effect, post_effect, pre_ops, post_ops)
@@ -236,7 +256,13 @@ class Evotype(object):
                                                 pre_effect, post_effect, pre_ops, post_ops)
 
     def conjugate_state_term_rep(self, term_rep):
-        """ Turns a state term => effect term via conjugation of the state """
+        """
+        Turns a state term => effect term via conjugation of the state.
+
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
+        """
         coeff = term_rep.coeff
         mag = term_rep.magnitude
         logmag = term_rep.logmagnitude

@@ -22,6 +22,8 @@ import scipy.linalg as _spl
 import scipy.sparse as _sps
 import scipy.sparse.linalg as _spsl
 
+from pygsti.tools.legacytools import deprecate as _deprecate
+from pygsti.tools.legacytools import TERM_SIM_DEPRECATION_MESSAGE as _TERM_SIM_DEPRECATION_MESSAGE
 from pygsti.modelmembers.operations.linearop import LinearOperator as _LinearOperator
 from pygsti.modelmembers.operations.lindbladerrorgen import LindbladErrorgen as _LindbladErrorgen
 from pygsti.modelmembers.operations.embeddederrorgen import EmbeddedErrorgen as _EmbeddedErrorGen
@@ -61,35 +63,29 @@ class ExpErrorgenOp(_LinearOperator, _Torchable, _ErrorGeneratorContainer):
 
         #Create representation object
         rep_type_order = ('dense', 'experrgen') if evotype.prefer_dense_reps else ('experrgen', 'dense')
-        rep = None
+        supports_key = {'dense': 'dense superop', 'experrgen': 'experrorgen'}
         for rep_type in rep_type_order:
-            try:
-                if rep_type == 'experrgen':
-                    # "sparse mode" => don't ever compute matrix-exponential explicitly
-                    rep = evotype.create_experrorgen_rep(self.errorgen._rep)
-                elif rep_type == 'dense':
-                    # UNSPECIFIED BASIS -- we set basis=None below, which may not work with all evotypes,
-                    #  and should be replaced with the basis of contained ops (if any) once we establish
-                    #  a common .basis or ._basis attribute of representations (which could still be None)
-                    rep = evotype.create_dense_superop_rep(None, None, state_space)
-
-                    # Cache values - for later work with dense rep
-                    self.exp_err_gen = None   # used for dense_rep=True mode to cache qty needed in deriv_wrt_params
-                    self.base_deriv = None
-                    self.base_hessian = None
-                else:
-                    assert(False), "Logic error!"
-
-                self._rep_type = rep_type
+            if evotype.supports(supports_key[rep_type]):
                 break
-
-            except AttributeError:
-                pass  # just go to the next rep_type
-
-        if rep is None:
+        else:
             raise ValueError("Unable to construct representation with evotype: %s" % str(evotype))
 
-        # Caches in case terms are used
+        if rep_type == 'experrgen':
+            # "sparse mode" => don't ever compute matrix-exponential explicitly
+            rep = evotype.create_experrorgen_rep(self.errorgen._rep)
+        else:
+            # UNSPECIFIED BASIS -- we set basis=None below, which may not work with all evotypes,
+            #  and should be replaced with the basis of contained ops (if any) once we establish
+            #  a common .basis or ._basis attribute of representations (which could still be None)
+            rep = evotype.create_dense_superop_rep(None, None, state_space)
+
+            # Cache values - for later work with dense rep
+            self.exp_err_gen = None   # used for dense_rep=True mode to cache qty needed in deriv_wrt_params
+            self.base_deriv = None
+            self.base_hessian = None
+        self._rep_type = rep_type
+
+        # term caches: used only by the deprecated TermForwardSimulator machinery (remove in 0.12, see #916)
         self.terms = {}
         self.exp_terms_cache = {}  # used for repeated calls to the exponentiate_terms function
         self.local_term_poly_coeffs = {}
@@ -174,6 +170,7 @@ class ExpErrorgenOp(_LinearOperator, _Torchable, _ErrorGeneratorContainer):
         None
         """
         _modelmember.ModelMember.set_gpindices(self, gpindices, parent, memo)
+        # term caches: used only by the deprecated TermForwardSimulator machinery (remove in 0.12, see #916)
         self.terms = {}  # clear terms cache since param indices have changed now
         self.exp_terms_cache = {}
         self.local_term_poly_coeffs = {}
@@ -447,9 +444,14 @@ class ExpErrorgenOp(_LinearOperator, _Torchable, _ErrorGeneratorContainer):
         self._update_rep(close)
         self.dirty = dirty_value
 
+    @_deprecate(message=_TERM_SIM_DEPRECATION_MESSAGE, suppress_nested=True)
     def taylor_order_terms(self, order, max_polynomial_vars=100, return_coeff_polys=False):
         """
         Get the `order`-th order Taylor-expansion terms of this operation.
+
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
 
         This function either constructs or returns a cached list of the terms at
         the given order.  Each term is "rank-1", meaning that its action on a
@@ -495,7 +497,13 @@ class ExpErrorgenOp(_LinearOperator, _Torchable, _ErrorGeneratorContainer):
             return self.terms[order]
 
     def _compute_taylor_order_terms(self, order, max_polynomial_vars):  # separated for profiling
+        """
+        Compute the Taylor-expansion terms of this operation at a given order.
 
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
+        """
         mapvec = _np.ascontiguousarray(_np.zeros(max_polynomial_vars, _np.int64))
         for ii, i in enumerate(self.gpindices_as_array()):
             mapvec[ii] = i
@@ -534,9 +542,14 @@ class ExpErrorgenOp(_LinearOperator, _Torchable, _ErrorGeneratorContainer):
         # only cache terms with *global* indices to avoid confusion...
         self.terms[order] = _compose_poly_indices(loc_terms)
 
+    @_deprecate(message=_TERM_SIM_DEPRECATION_MESSAGE, suppress_nested=True)
     def taylor_order_terms_above_mag(self, order, max_polynomial_vars, min_term_mag):
         """
         Get the `order`-th order Taylor-expansion terms of this operation that have magnitude above `min_term_mag`.
+
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
 
         This function constructs the terms at the given order which have a magnitude (given by
         the absolute value of their coefficient) that is greater than or equal to `min_term_mag`.
@@ -623,9 +636,14 @@ class ExpErrorgenOp(_LinearOperator, _Torchable, _ErrorGeneratorContainer):
         return terms
 
     @property
+    @_deprecate(message=_TERM_SIM_DEPRECATION_MESSAGE, suppress_nested=True)
     def total_term_magnitude(self):
         """
         Get the total (sum) of the magnitudes of all this operator's terms.
+
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
 
         The magnitude of a term is the absolute value of its coefficient, so
         this function returns the number you'd get from summing up the
@@ -642,9 +660,14 @@ class ExpErrorgenOp(_LinearOperator, _Torchable, _ErrorGeneratorContainer):
         #return _np.exp(self.errorgen.total_term_magnitude)  # overflows sometimes
 
     @property
+    @_deprecate(message=_TERM_SIM_DEPRECATION_MESSAGE, suppress_nested=True)
     def total_term_magnitude_deriv(self):
         """
         The derivative of the sum of *all* this operator's terms.
+
+        .. deprecated:: 0.11
+            Exists solely to support the deprecated `TermForwardSimulator`; will be removed
+            in pyGSTi 0.12.  See https://github.com/sandialabs/pyGSTi/issues/916.
 
         Computes the derivative of the total (sum) of the magnitudes of all this
         operator's terms with respect to the operators (local) parameters.
