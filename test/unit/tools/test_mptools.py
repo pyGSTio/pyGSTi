@@ -649,9 +649,14 @@ class MPToolsTester(BaseCase):
             with warnings.catch_warnings(record=True) as recorded:
                 warnings.simplefilter("always")
                 mpt.warn_if_insufficient_memory(10**9, task_name="test_unknown")
-        self.assertEqual(len(recorded), 1)
-        self.assertTrue(issubclass(recorded[0].category, InsufficientMemoryWarning))
-        self.assertIn("Unable to resolve available system memory", str(recorded[0].message))
+            self.assertEqual(len(recorded), 0)
+
+            with warnings.catch_warnings(record=True) as recorded:
+                warnings.simplefilter("always")
+                mpt.warn_if_insufficient_memory(10**9, task_name="test_unknown", warn_if_failed=True)
+            self.assertEqual(len(recorded), 1)
+            self.assertTrue(issubclass(recorded[0].category, InsufficientMemoryWarning))
+            self.assertIn("Unable to resolve available system memory", str(recorded[0].message))
 
     def test_warn_if_insufficient_memory(self):
         avail = mpt.get_available_system_memory()

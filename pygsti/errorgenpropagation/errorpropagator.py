@@ -28,7 +28,8 @@ from pygsti.baseobjs import Label, ExplicitElementaryErrorgenBasis as _ExplicitE
 from pygsti.baseobjs.errorgenlabel import ElementaryErrorgenLabel as _ElementaryErrorgenLabel
 from pygsti.baseobjs.errorgenlabel import LocalElementaryErrorgenLabel as _LEEL 
 from pygsti.baseobjs.errorgenlabel import GlobalElementaryErrorgenLabel as _GEEL
-import pygsti.tools.errgenproptools as _eprop
+import pygsti.tools.errorgenpropagation as _eprop
+from pygsti.tools.errorgenpropagation.parallelutils import estimate_propagation_peak_memory, _should_parallelize_layer_prop, _prop_layer_chunk_worker
 import pygsti.tools.basistools as _bt
 import pygsti.tools.matrixtools as _mt
 import pygsti.tools.optools as _ot
@@ -42,7 +43,6 @@ from pygsti.tools.mptools import (
     warn_if_insufficient_memory as _warn_if_insufficient_memory,
     resolve_pool_workers as _resolve_pool_workers,
     _pool_scope,
-    WORKER_PROCESS_BASELINE_BYTES as _WORKER_PROCESS_BASELINE_BYTES,
 )
 import multiprocessing.pool as _mppool
 from itertools import islice
@@ -53,84 +53,6 @@ if TYPE_CHECKING:
     from pygsti.circuits import Circuit as _Circuit
     from pygsti.baseobjs import Basis as _Basis
 
-
-def estimate_propagation_peak_memory(
-    n_qubits: int,
-    n_layers: int,
-    avg_errorgens_per_layer: int,
-    num_workers: Union[int, str, None] = "auto",
-) -> int:
-    """
-    Estimates the additional peak memory in bytes (beyond the calling process's existing
-    footprint) needed for single-circuit layer propagation.
-
-    Parameters
-    ----------
-    n_qubits : int
-        Number of qubits in the circuit.
-    n_layers : int
-        Number of circuit layers (L).
-    avg_errorgens_per_layer : int
-        Average number of elementary error generator terms per layer (K).
-    num_workers : int, str, or None, optional
-        Target worker count (defaults to "auto").
-
-    Returns
-    -------
-    int
-        Estimated peak memory footprint in bytes.
-    """
-    w = _determine_num_workers(num_workers)
-    if w < 1:
-        raise ValueError(f"Worker count must be at least 1, got {w}.")
-    master_base = 0  # the calling process's footprint is already excluded from available memory
-    worker_base = _WORKER_PROCESS_BASELINE_BYTES if w > 1 else 0
-    bytes_per_term = _eprop.measure_lse_entry_size(n_qubits)
-    layers_per_worker = max(1, n_layers // max(1, w))
-    worker_buffer = (layers_per_worker * avg_errorgens_per_layer * bytes_per_term) if w > 1 else 0
-    master_layers_bytes = n_layers * avg_errorgens_per_layer * bytes_per_term
-    total_bytes = master_base + master_layers_bytes + (w * worker_base) + (w * worker_buffer)
-    return int(total_bytes)
-
-
-def _should_parallelize_layer_prop(
-    n_qubits: int,
-    num_layers: int,
-    avg_terms_per_layer: int,
-    num_workers: Union[int, str, None] = "auto",
-) -> bool:
-    """
-    Internal helper: determines whether layer propagation should be parallelized across layer blocks.
-    """
-    workers = _determine_num_workers(num_workers)
-    if workers < 1:
-        raise ValueError(f"Worker count must be at least 1, got {workers}.")
-    if workers == 1:
-        return False
-
-    forced = _eprop._forced_parallelism_mode("layer_prop")
-    if forced is not None:
-        return forced
-
-    min_depth = _eprop._MANUAL_PARALLEL_OVERRIDES.get("min_layer_prop_depth", None)
-    if min_depth is not None:
-        return num_layers >= min_depth
-
-    cutoffs = _eprop.DEFAULT_PARALLEL_THRESHOLDS[_eprop._qubit_scale_tier(n_qubits)]
-    return num_layers >= cutoffs['min_layer_prop_depth']
-
-
-def _prop_layer_chunk_worker(chunk_items):
-    """Module-level task runner for chunked layer propagation (picklable under spawn)."""
-    with _eprop._cyclic_gc_paused():
-        chunk_results = []
-        for idx, err_l, prop_l in chunk_items:
-            new_d = {}
-            for lbl, rate in err_l.items():
-                res = lbl.propagate_error_gen_tableau(prop_l, rate)
-                new_d[res[0]] = res[1]
-            chunk_results.append((idx, new_d))
-        return chunk_results
 
 
 class ErrorGeneratorPropagator:
