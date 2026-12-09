@@ -1881,13 +1881,14 @@ def _ideal_prep_specifier(name, prep, basis, udims):
     specifies it.  Raises `ValueError` for a prep that isn't a pure state, as `create_processor_spec`
     does for a gate that isn't unitary.
     """
-    rho = _bt.vec_to_stdmx(prep.to_dense('HilbertSchmidt'), basis, keep_complex=True)
-    if not (_np.linalg.norm(rho - rho.conj().T) < _SPAM_SPEC_TOL
-            and abs(_np.trace(rho) - 1.0) < _SPAM_SPEC_TOL
-            and _np.linalg.norm(rho @ rho - rho) < _SPAM_SPEC_TOL):
+    superket = prep.to_dense('HilbertSchmidt')
+    rho = _bt.vec_to_stdmx(superket, basis, keep_complex=True)
+    trace_error = abs(_np.trace(rho) - 1.0)
+    if not (_mt.is_projector(rho, _SPAM_SPEC_TOL) and trace_error < _SPAM_SPEC_TOL):
         raise ValueError(("State preparation '%s' is not a pure state, so it can't be written to a processor"
                           " specification, which holds only ideal (pure) state preparations.") % name)
-    evals, evecs = _np.linalg.eigh(_np.real_if_close((rho + rho.conj().T) / 2))
+    rho_real_if_close = _np.real_if_close(rho.copy())
+    evecs, evals, _ = _mt.eigendecomposition(rho_real_if_close, assume_hermitian=True)
     psi = evecs[:, _np.argmax(evals)]
 
     diag = _np.real(_np.diag(rho))
@@ -1897,7 +1898,9 @@ def _ideal_prep_specifier(name, prep, basis, udims):
             return None
         return 'rho_' + _computational_digit_strings(udims)[i]
 
-    psi = psi * _np.exp(-1j * _np.angle(psi[_np.argmax(_np.abs(psi))]))  # fix the global phase
+    # Fix the global phase so the largest-magnitude amplitude is real and positive.
+    largest = psi[_np.argmax(_np.abs(psi))]
+    psi = psi * _np.exp(-1j * _np.angle(largest))
     return _np.real_if_close(psi)
 
 
@@ -1909,24 +1912,27 @@ def _ideal_povm_specifier(name, povm, basis, udims):
     `ValueError` for a POVM that isn't projective, as `create_processor_spec` does for a gate that
     isn't unitary.
     """
-    effects = {str(elbl): _bt.vec_to_stdmx(effect.to_dense('HilbertSchmidt'), basis, keep_complex=True)
-               for elbl, effect in povm.items()}
+    effects = {}
+    for elbl, effect in povm.items():
+        superket = effect.to_dense('HilbertSchmidt')
+        effects[str(elbl)] = _bt.vec_to_stdmx(superket, basis, keep_complex=True)
     dim = int(_np.prod(udims))
-    total = sum(effects.values())
-    if not (all(_np.linalg.norm(E - E.conj().T) < _SPAM_SPEC_TOL and _np.linalg.norm(E @ E - E) < _SPAM_SPEC_TOL
-                for E in effects.values())
-            and _np.linalg.norm(total - _np.identity(dim)) < _SPAM_SPEC_TOL):
+    completeness_error = _np.linalg.norm(sum(effects.values()) - _np.identity(dim))
+    all_projectors = all(_mt.is_projector(E, _SPAM_SPEC_TOL) for E in effects.values())
+    if not (all_projectors and completeness_error < _SPAM_SPEC_TOL):
         raise ValueError(("POVM '%s' is not projective, so it can't be written to a processor specification,"
                           " which holds only ideal (projective) POVMs.") % name)
 
     strings = _computational_digit_strings(udims)
-    if set(effects.keys()) == set(strings) and all(
-            abs(effects[s][i, i] - 1.0) < _SPAM_SPEC_TOL for i, s in enumerate(strings)):
+    is_computational = set(effects.keys()) == set(strings) and all(
+        abs(effects[s][i, i] - 1.0) < _SPAM_SPEC_TOL for i, s in enumerate(strings))
+    if is_computational:
         return None if name in ('Mdefault', 'Mz') else 'Mz'
 
     spec = {}
     for elbl, E in effects.items():
-        evals, evecs = _np.linalg.eigh(_np.real_if_close((E + E.conj().T) / 2))
+        E_real_if_close = _np.real_if_close(E.copy())
+        evecs, evals, _ = _mt.eigendecomposition(E_real_if_close, assume_hermitian=True)
         spec[elbl] = [_np.real_if_close(evecs[:, k]) for k in range(dim) if evals[k] > 0.5]
     return spec
 
@@ -1941,7 +1947,8 @@ def _rank_one_pure_factor(mx):
         return None
     u = U[:, 0]
     c = u.conj() @ mx @ u
-    if _np.linalg.norm(mx - c * _np.outer(u, u.conj())) > _SPAM_SPEC_TOL:
+    uu = _np.outer(u, u.conj())
+    if _np.linalg.norm(mx - c * uu) > _SPAM_SPEC_TOL:
         return None
     return c, u
 
@@ -1959,8 +1966,10 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
     does for a gate that isn't unitary.
     """
     dim = int(_np.prod(udims))
-    members = {str(k): _bt.change_basis(member.to_dense('HilbertSchmidt'), basis, 'std')
-               for k, member in instrument.items()}
+    members = {}
+    for k, member in instrument.items():
+        superop = member.to_dense('HilbertSchmidt')
+        members[str(k)] = _bt.change_basis(superop, basis, 'std')
 
     def _not_ideal(why):
         return ValueError(("Instrument '%s' %s, so it can't be written to a processor specification, which holds"
@@ -1968,18 +1977,21 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
                            " rho -> <phi|rho|phi> |psi><psi| with orthonormal input states phi).") % (str(name), why))
 
     def _adjoint_on(M, X):  # the Hilbert-Schmidt adjoint of superoperator M (std basis, row-major vec) applied to X
-        return (M.conj().T @ X.ravel()).reshape(dim, dim)
+        vec = M.conj().T @ X.ravel()
+        return vec.reshape(dim, dim)
 
     identity = _np.identity(dim)
-    if _np.linalg.norm(_adjoint_on(sum(members.values()), identity) - identity) > _SPAM_SPEC_TOL:
+    total_effect = _adjoint_on(sum(members.values()), identity)
+    if _np.linalg.norm(total_effect - identity) > _SPAM_SPEC_TOL:
         raise _not_ideal("is not trace preserving")
 
     strings = _computational_digit_strings(udims)
     if all(ud == 2 for ud in udims) and set(members.keys()) == set(strings):
-        def _proj_vec(i):
-            return _np.outer(identity[i], identity[i]).ravel()
-        if all(_np.linalg.norm(members[s] - _np.outer(_proj_vec(i), _proj_vec(i))) < _SPAM_SPEC_TOL
-               for i, s in enumerate(strings)):
+        def _ideal_member_error(i, s):  # distance from rho -> <i|rho|i> |i><i|
+            proj_vec = _np.outer(identity[i], identity[i]).ravel()
+            ideal = _np.outer(proj_vec, proj_vec)
+            return _np.linalg.norm(members[s] - ideal)
+        if all(_ideal_member_error(i, s) < _SPAM_SPEC_TOL for i, s in enumerate(strings)):
             return None if str(name) == 'Iz' else 'Iz'
 
     # Input states: within the support of each member's effect M^dag(I), diagonalize M^dag(R) for a fixed
@@ -1992,24 +2004,26 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
     spec = {}
     for k, M in members.items():
         effect = _adjoint_on(M, identity)
-        effect = (effect + effect.conj().T) / 2
-        evals, evecs = _np.linalg.eigh(effect)
-        support = evecs[:, evals > 0.5]  # eigenvalues are 0 or 1 for an ideal member
-        if not _np.allclose(evals[evals > 0.5], 1.0, atol=_SPAM_SPEC_TOL) \
-           or not _np.allclose(evals[evals <= 0.5], 0.0, atol=_SPAM_SPEC_TOL):
+        if not _mt.is_projector(effect, _SPAM_SPEC_TOL):
             raise _not_ideal("member '%s' has an effect that isn't a projector" % k)
-        H = support.conj().T @ _adjoint_on(M, R) @ support
-        _, W = _np.linalg.eigh((H + H.conj().T) / 2)
+        evecs, evals, _ = _mt.eigendecomposition(effect, assume_hermitian=True)
+        support = evecs[:, evals > 0.5]  # eigenvalues are 0 or 1 for an ideal member
+        MdagR = _adjoint_on(M, R)
+        H = support.conj().T @ MdagR @ support
+        W, _, _ = _mt.eigendecomposition(H, assume_hermitian=True)
         terms = []
         rebuilt = _np.zeros_like(M)
-        for phi in (support @ W).T:
+        inputs = support @ W
+        for phi in inputs.T:
             phi_vec = _np.outer(phi, phi.conj()).ravel()
-            factor = _rank_one_pure_factor((M @ phi_vec).reshape(dim, dim))
+            output = (M @ phi_vec).reshape(dim, dim)
+            factor = _rank_one_pure_factor(output)
             if factor is None or abs(factor[0].imag) > _SPAM_SPEC_TOL or factor[0].real < -_SPAM_SPEC_TOL:
                 raise _not_ideal("member '%s' doesn't send each input state to a pure state" % k)
             c, psi = factor
             psi = _np.sqrt(max(c.real, 0.0)) * psi
-            rebuilt += _np.outer(_np.outer(psi, psi.conj()).ravel(), phi_vec.conj())
+            psi_vec = _np.outer(psi, psi.conj()).ravel()
+            rebuilt += _np.outer(psi_vec, phi_vec.conj())
             terms.append((_np.real_if_close(psi), _np.real_if_close(phi)))
         if _np.linalg.norm(rebuilt - M) > _SPAM_SPEC_TOL:
             raise _not_ideal("member '%s' is not a sum of measure-and-prepare terms" % k)
