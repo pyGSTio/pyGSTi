@@ -31,6 +31,9 @@ Why this rather than ``jupyter nbconvert --execute --inplace`` directly:
   --allow-errors`` exits 0, so recording a traceback and failing the job are
   mutually exclusive there. Here ``--allow-errors`` controls only whether
   execution *continues*; the exit status always reflects whether any cell errored.
+* **Cell tags.** The tutorials carry tags written for ``pytest --nbval-lax``.
+  ``nbval-skip`` and ``nbval-raises-exception`` are honored alongside nbclient's
+  own ``skip-execution`` and ``raises-exception``; see ``apply_cell_tags()``.
 * **No new dependency.** ``.[docs]`` pulls in ``nbclient`` and ``ipykernel``
   (via ``jupyter-book`` -> ``myst-nb``) but **not** ``nbconvert``.
 
@@ -94,6 +97,12 @@ SERIAL_CHAIN = [
 # execution happens here instead, so that key would be inert.
 # --------------------------------------------------------------------------
 EXCLUDE = []
+
+# Cell tags. nbclient acts on SKIP_TAG and RAISES_TAG itself; the nbval tags the
+# tutorials still carry are translated to them by apply_cell_tags().
+SKIP_TAG = "skip-execution"
+RAISES_TAG = "raises-exception"
+NBVAL_TAGS = {"nbval-skip": SKIP_TAG, "nbval-raises-exception": RAISES_TAG}
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Any CPython default repr ending in " at 0x...>". Deliberately broad: the
@@ -237,9 +246,52 @@ def normalize(nb, paths: list) -> None:
     nb.metadata.get("language_info", {}).pop("version", None)
 
 
+def _tags(cell) -> set:
+    return set(cell.get("metadata", {}).get("tags", []))
+
+
+def apply_cell_tags(nb) -> list:
+    """Translate nbval's cell tags into the ones nbclient acts on.
+
+    The tutorials were tagged for ``pytest --nbval-lax``, which this driver
+    replaced. nbclient natively honors ``skip-execution`` (cell is not run) and
+    ``raises-exception`` (an error in the cell is expected), but not nbval's
+    ``nbval-skip`` and ``nbval-raises-exception``. This adds the nbclient tag to
+    each cell carrying the nbval one and returns the original tag lists, so
+    ``restore_cell_tags`` can put them back before the notebook is written.
+
+    A skipped cell also loses any outputs left from an earlier local run, for the
+    same reason excluded notebooks do (see ``main``).
+
+    ``nbval-ignore-output`` and ``nbval-check-output`` need nothing: under
+    ``--nbval-lax`` nbval compared no outputs, and neither does this driver.
+    """
+    original = []
+    for cell in nb.cells:
+        tags = cell.get("metadata", {}).get("tags")
+        original.append(None if tags is None else list(tags))
+        extra = [nbclient_tag for nbval_tag, nbclient_tag in NBVAL_TAGS.items()
+                 if nbval_tag in _tags(cell) and nbclient_tag not in _tags(cell)]
+        if extra:
+            cell.metadata["tags"] = list(tags) + extra
+        if cell.cell_type == "code" and SKIP_TAG in _tags(cell):
+            cell.outputs = []
+            cell.execution_count = None
+    return original
+
+
+def restore_cell_tags(nb, original: list) -> None:
+    for cell, tags in zip(nb.cells, original):
+        if tags is None:
+            cell.get("metadata", {}).pop("tags", None)
+        else:
+            cell.metadata["tags"] = tags
+
+
 def run_one(path: pathlib.Path, timeout: int, allow_errors: bool,
             logdir: pathlib.Path, paths: list) -> dict:
     nb = nbformat.read(path, as_version=4)
+    original_tags = apply_cell_tags(nb)
     client = NotebookClient(
         nb,
         timeout=timeout,                        # PER CELL, not per notebook
@@ -261,10 +313,14 @@ def run_one(path: pathlib.Path, timeout: int, allow_errors: bool,
     except Exception as e:                       # kernel died, OOM, ...
         status, detail = "crash", f"{type(e).__name__}: {e}"
     finally:
+        # A cell tagged to raise has recorded the error it was expected to raise;
+        # that isn't a failure, so it must not count below.
+        expected = {i for i, c in enumerate(nb.cells) if RAISES_TAG in _tags(c)}
+        restore_cell_tags(nb, original_tags)
         normalize(nb, paths)
         nbformat.write(nb, path)                 # always persist what did run
 
-    bad = sorted({i for i, c in enumerate(nb.cells)
+    bad = sorted({i for i, c in enumerate(nb.cells) if i not in expected
                   for o in c.get("outputs", []) if o.get("output_type") == "error"})
     rec = {"notebook": str(path), "status": status, "detail": detail,
            "seconds": round(time.time() - t0, 1), "error_cells": bad}
