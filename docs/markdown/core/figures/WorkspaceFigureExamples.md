@@ -273,12 +273,14 @@ obj.saveas("../../../tutorial_files/tempTest/testSave.pkl")
 obj.saveas("../../../tutorial_files/tempTest/testSave.html")
 ```
 
-Saving a *table* as a pdf requires `pdflatex` installed and on the system path: tables render to LaTeX first, then get compiled. Plots take a different route, converting the Plotly figure to a matplotlib one, so plot pdfs need no LaTeX.
+Saving a *table* as a pdf requires `pdflatex` installed and on the system path: tables render to LaTeX first, then get compiled. Plots take a different route, converting the Plotly figure to a matplotlib one, so plot pdfs need no LaTeX. The cell below skips the table pdf when `pdflatex` isn't available.
 
 ```{code-cell} ipython3
-:tags: [nbval-skip]
-
-obj.saveas("../../../tutorial_files/tempTest/testSave.pdf")
+import shutil
+if shutil.which("pdflatex"):
+    obj.saveas("../../../tutorial_files/tempTest/testSave.pdf")
+else:
+    print("pdflatex isn't on the system path, so the table pdf is skipped.")
 ```
 
 ## Exporting notebooks to HTML
