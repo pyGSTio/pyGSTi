@@ -140,6 +140,9 @@ class InstrumentsInProcessorSpecTester(BaseCase):
             (2, 'Iparity', {'even': [('00', '00'), ('11', '11')], 'odd': [('01', '01'), ('10', '10')]}),
             # X-parity: as above in a rotated basis, where the terms' weights are degenerate
             (2, 'Ixparity', {'even': [(pp, pp), (mm, mm)], 'odd': [(pm, pm), (mp, mp)]}),
+            # Z-parity, then reset: a member's terms share an output, so their input states are only
+            # determined up to a change of basis within their span
+            (2, 'Iparityreset', {'even': [('00', '00'), ('00', '11')], 'odd': [('01', '01'), ('01', '10')]}),
         ]
         for nq, name, spec in cases:
             pspec = QubitProcessorSpec(nq, ['Gxpi2'], geometry='line', instrument_names=[name],
