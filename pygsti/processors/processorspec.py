@@ -445,7 +445,11 @@ class QuditProcessorSpec(ProcessorSpec):
             elif isinstance(obj, dict) and "module" in obj:  # then a NicelySerializable object
                 return _NicelySerializable.from_nice_serialization(obj)
             elif isinstance(obj, list):
-                if len(obj) == 2:
+                def _is_rank1_term(t):  # a serialized (effect, prep) pair: each a string or a 1D encoded vector
+                    return isinstance(t, (list, tuple)) and len(t) == 2 and all(
+                        isinstance(x, str) or (isinstance(x, list) and not any(isinstance(y, list) for y in x))
+                        for x in t)
+                if len(obj) > 0 and all(_is_rank1_term(t) for t in obj):
                     return [(_unserialize_state(espec), _unserialize_state(rspec)) for espec, rspec in obj]
                 else:
                     # TODO: Not quite right parameterization

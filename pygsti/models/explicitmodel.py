@@ -1706,14 +1706,36 @@ class ExplicitOpModel(_mdl.OpModel):
         assert(len(qudit_labels) == nqudits), \
             "Length of `qudit_labels` must equal %d (not %d)!" % (nqudits, len(qudit_labels))
 
+        prep_names = [str(lbl) for lbl in self.preps.keys()]
+        nonstd_preps = {}
+        for lbl, prep in self.preps.items():
+            spec = _ideal_prep_specifier(str(lbl), prep, self.basis, all_udims)
+            if spec is not None:
+                nonstd_preps[str(lbl)] = spec
+
+        povm_names = [str(lbl) for lbl in self.povms.keys()]
+        nonstd_povms = {}
+        for lbl, povm in self.povms.items():
+            spec = _ideal_povm_specifier(str(lbl), povm, self.basis, all_udims)
+            if spec is not None:
+                nonstd_povms[str(lbl)] = spec
+
+        instrument_names = list(self.instruments.keys())
+        nonstd_instruments = {}
+        for lbl, inst in self.instruments.items():
+            spec = _ideal_instrument_specifier(lbl, inst, self.basis, all_udims)
+            if spec is not None:
+                nonstd_instruments[lbl] = spec
+
+        spam_kwargs = dict(prep_names=prep_names, povm_names=povm_names,
+                           nonstd_preps=nonstd_preps, nonstd_povms=nonstd_povms,
+                           instrument_names=instrument_names, nonstd_instruments=nonstd_instruments)
         if all([udim == 2 for udim in all_udims]):
             return _QubitProcessorSpec(nqudits, list(gate_unitaries.keys()), gate_unitaries, availability,
-                                       qubit_labels=qudit_labels,
-                                       instrument_names=list(self.instruments.keys()), nonstd_instruments=self.instruments)
+                                       qubit_labels=qudit_labels, **spam_kwargs)
         else:
             return _QuditProcessorSpec(qudit_labels, all_udims, list(gate_unitaries.keys()), gate_unitaries,
-                                       availability,
-                                       instrument_names=list(self.instruments.keys()), nonstd_instruments=self.instruments)
+                                       availability, **spam_kwargs)
 
     def copy(self) -> ExplicitOpModel:
         c = super().copy()  # <-- that is indeed an ExplicitOpModel
@@ -1829,6 +1851,170 @@ class ExplicitOpModel(_mdl.OpModel):
     def _op_decomposition(self, op_label):
         """Returns the target and error-generator-containing error map parts of the operation for `op_label` """
         return self.operations[op_label], self.operations[op_label]
+
+
+_SPAM_SPEC_TOL = 1e-6  # absolute tolerance for recognizing ideal (pure / projective) SPAM in a processor spec
+
+
+def _computational_digit_strings(udims):
+    """ Standard-basis outcome strings in index order (first qudit is the most significant digit). """
+    return [''.join(map(str, digits)) for digits in _itertools.product(*[range(ud) for ud in udims])]
+
+
+def _computational_index_named_by(name, udims):
+    """
+    The standard-basis index that a processor spec reads from a prep *name* used as its own specifier
+    (`"rho_<digits>"` or `"rho<int>"`), or `None` if the name isn't such a specifier.
+    """
+    if name.startswith('rho_') and name[len('rho_'):].isdigit():
+        digits = name[len('rho_'):]
+        strings = _computational_digit_strings(udims)
+        return strings.index(digits) if digits in strings else None
+    if name.startswith('rho') and name[len('rho'):].isdigit():
+        return int(name[len('rho'):])
+    return None
+
+
+def _ideal_prep_specifier(name, prep, basis, udims):
+    """
+    The processor-spec specifier for an ideal (pure) state preparation, or `None` when `name` already
+    specifies it.  Raises `ValueError` for a prep that isn't a pure state, as `create_processor_spec`
+    does for a gate that isn't unitary.
+    """
+    rho = _bt.vec_to_stdmx(prep.to_dense('HilbertSchmidt'), basis, keep_complex=True)
+    if not (_np.linalg.norm(rho - rho.conj().T) < _SPAM_SPEC_TOL
+            and abs(_np.trace(rho) - 1.0) < _SPAM_SPEC_TOL
+            and _np.linalg.norm(rho @ rho - rho) < _SPAM_SPEC_TOL):
+        raise ValueError(("State preparation '%s' is not a pure state, so it can't be written to a processor"
+                          " specification, which holds only ideal (pure) state preparations.") % name)
+    evals, evecs = _np.linalg.eigh(_np.real_if_close((rho + rho.conj().T) / 2))
+    psi = evecs[:, _np.argmax(evals)]
+
+    diag = _np.real(_np.diag(rho))
+    i = int(_np.argmax(diag))
+    if abs(diag[i] - 1.0) < _SPAM_SPEC_TOL:  # a computational-basis state
+        if _computational_index_named_by(name, udims) == i:
+            return None
+        return 'rho_' + _computational_digit_strings(udims)[i]
+
+    psi = psi * _np.exp(-1j * _np.angle(psi[_np.argmax(_np.abs(psi))]))  # fix the global phase
+    return _np.real_if_close(psi)
+
+
+def _ideal_povm_specifier(name, povm, basis, udims):
+    """
+    The processor-spec specifier for an ideal (projective) POVM, or `None` when `name` already
+    specifies it.  A computational-basis POVM gets the string specifier `'Mz'`; any other projective
+    POVM gets a dict mapping each effect label to the pure states spanning its projector.  Raises
+    `ValueError` for a POVM that isn't projective, as `create_processor_spec` does for a gate that
+    isn't unitary.
+    """
+    effects = {str(elbl): _bt.vec_to_stdmx(effect.to_dense('HilbertSchmidt'), basis, keep_complex=True)
+               for elbl, effect in povm.items()}
+    dim = int(_np.prod(udims))
+    total = sum(effects.values())
+    if not (all(_np.linalg.norm(E - E.conj().T) < _SPAM_SPEC_TOL and _np.linalg.norm(E @ E - E) < _SPAM_SPEC_TOL
+                for E in effects.values())
+            and _np.linalg.norm(total - _np.identity(dim)) < _SPAM_SPEC_TOL):
+        raise ValueError(("POVM '%s' is not projective, so it can't be written to a processor specification,"
+                          " which holds only ideal (projective) POVMs.") % name)
+
+    strings = _computational_digit_strings(udims)
+    if set(effects.keys()) == set(strings) and all(
+            abs(effects[s][i, i] - 1.0) < _SPAM_SPEC_TOL for i, s in enumerate(strings)):
+        return None if name in ('Mdefault', 'Mz') else 'Mz'
+
+    spec = {}
+    for elbl, E in effects.items():
+        evals, evecs = _np.linalg.eigh(_np.real_if_close((E + E.conj().T) / 2))
+        spec[elbl] = [_np.real_if_close(evecs[:, k]) for k in range(dim) if evals[k] > 0.5]
+    return spec
+
+
+def _rank_one_pure_factor(mx):
+    """
+    Write a `d x d` matrix as `c * outer(u, u.conj())` with `u` a unit vector, returning `(c, u)`,
+    or `None` if the matrix isn't of that form.
+    """
+    U, s, _ = _np.linalg.svd(mx)
+    if s[0] < _SPAM_SPEC_TOL or (len(s) > 1 and s[1] > _SPAM_SPEC_TOL):
+        return None
+    u = U[:, 0]
+    c = u.conj() @ mx @ u
+    if _np.linalg.norm(mx - c * _np.outer(u, u.conj())) > _SPAM_SPEC_TOL:
+        return None
+    return c, u
+
+
+def _ideal_instrument_specifier(name, instrument, basis, udims):
+    """
+    The processor-spec specifier for an ideal instrument, or `None` when `name` already specifies it.
+
+    An ideal instrument here is trace preserving, and each member is a sum of rank-1 terms
+    `rho -> <phi|rho|phi> |psi><psi|` whose input states `phi` are orthonormal (within and across
+    members) and whose output states `psi` are pure up to scale.  The computational-basis
+    instrument on qubits gets the string specifier `'Iz'`; any other ideal instrument gets a dict
+    mapping each member label to a list of `(psi, phi)` pairs, the order in which
+    `create_explicit_model` reads them.  Raises `ValueError` otherwise, as `create_processor_spec`
+    does for a gate that isn't unitary.
+    """
+    dim = int(_np.prod(udims))
+    members = {str(k): _bt.change_basis(member.to_dense('HilbertSchmidt'), basis, 'std')
+               for k, member in instrument.items()}
+
+    def _not_ideal(why):
+        return ValueError(("Instrument '%s' %s, so it can't be written to a processor specification, which holds"
+                           " only ideal instruments (trace preserving, each member a sum of terms"
+                           " rho -> <phi|rho|phi> |psi><psi| with orthonormal input states phi).") % (str(name), why))
+
+    def _adjoint_on(M, X):  # the Hilbert-Schmidt adjoint of superoperator M (std basis, row-major vec) applied to X
+        return (M.conj().T @ X.ravel()).reshape(dim, dim)
+
+    identity = _np.identity(dim)
+    if _np.linalg.norm(_adjoint_on(sum(members.values()), identity) - identity) > _SPAM_SPEC_TOL:
+        raise _not_ideal("is not trace preserving")
+
+    strings = _computational_digit_strings(udims)
+    if all(ud == 2 for ud in udims) and set(members.keys()) == set(strings):
+        def _proj_vec(i):
+            return _np.outer(identity[i], identity[i]).ravel()
+        if all(_np.linalg.norm(members[s] - _np.outer(_proj_vec(i), _proj_vec(i))) < _SPAM_SPEC_TOL
+               for i, s in enumerate(strings)):
+            return None if str(name) == 'Iz' else 'Iz'
+
+    # Input states: within the support of each member's effect M^dag(I), diagonalize M^dag(R) for a fixed
+    # generic Hermitian R.  For an ideal member M^dag(R) = sum_j <psi_j|R|psi_j> |phi_j><phi_j|, so its
+    # eigenvectors are the phi_j (any basis of a degenerate eigenspace works: those terms share an output).
+    rng = _np.random.default_rng(20261208)
+    R = rng.standard_normal((dim, dim)) + 1j * rng.standard_normal((dim, dim))
+    R = R + R.conj().T
+
+    spec = {}
+    for k, M in members.items():
+        effect = _adjoint_on(M, identity)
+        effect = (effect + effect.conj().T) / 2
+        evals, evecs = _np.linalg.eigh(effect)
+        support = evecs[:, evals > 0.5]  # eigenvalues are 0 or 1 for an ideal member
+        if not _np.allclose(evals[evals > 0.5], 1.0, atol=_SPAM_SPEC_TOL) \
+           or not _np.allclose(evals[evals <= 0.5], 0.0, atol=_SPAM_SPEC_TOL):
+            raise _not_ideal("member '%s' has an effect that isn't a projector" % k)
+        H = support.conj().T @ _adjoint_on(M, R) @ support
+        _, W = _np.linalg.eigh((H + H.conj().T) / 2)
+        terms = []
+        rebuilt = _np.zeros_like(M)
+        for phi in (support @ W).T:
+            phi_vec = _np.outer(phi, phi.conj()).ravel()
+            factor = _rank_one_pure_factor((M @ phi_vec).reshape(dim, dim))
+            if factor is None or abs(factor[0].imag) > _SPAM_SPEC_TOL or factor[0].real < -_SPAM_SPEC_TOL:
+                raise _not_ideal("member '%s' doesn't send each input state to a pure state" % k)
+            c, psi = factor
+            psi = _np.sqrt(max(c.real, 0.0)) * psi
+            rebuilt += _np.outer(_np.outer(psi, psi.conj()).ravel(), phi_vec.conj())
+            terms.append((_np.real_if_close(psi), _np.real_if_close(phi)))
+        if _np.linalg.norm(rebuilt - M) > _SPAM_SPEC_TOL:
+            raise _not_ideal("member '%s' is not a sum of measure-and-prepare terms" % k)
+        spec[k] = terms
+    return spec
 
 
 def transform_composed_model(mdl: ExplicitOpModel, s : _GaugeGroupElement) -> ExplicitOpModel:

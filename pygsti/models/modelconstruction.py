@@ -1378,7 +1378,7 @@ def _create_spam_layers(processor_spec, modelnoise, local_noise,
                             effect_components.append(comp_espec)
                         else:
                             raise ValueError("Invalid POVM effect spec: %s" % str(comp_espec))
-                        effects_components.append((k, effect_components))
+                    effects_components.append((k, effect_components))
                 if convert_to_dmvecs:
                     effects = []
                     for k, effect_components in effects_components:

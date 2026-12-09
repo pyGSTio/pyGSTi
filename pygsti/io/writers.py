@@ -522,9 +522,15 @@ def write_empty_protocol_data(dirname, edesign, sparse="auto", clobber_ok=False)
 
     try:
         #Need different behavior based on the following scenarios:
-        #QubitProcessorSpec or QuditProcessorSpec with no value nonstd_povms
-        #QubitProcessorSpec or QuditProcessorSpec with value for nonstd_povms
-        if isinstance(edesign.processor_spec, QubitProcessorSpec) and not edesign.processor_spec.nonstd_povms:
+        #QubitProcessorSpec or QuditProcessorSpec whose first POVM has no dict specifier
+        #QubitProcessorSpec or QuditProcessorSpec whose first POVM has a dict specifier
+        #A POVM given by a string specifier (e.g. 'Mz') is a computational-basis POVM, so only a dict
+        #specifier for the first POVM changes the outcome labels.
+        pspec = edesign.processor_spec
+        first_povm_spec = pspec.povm_specifier(pspec.povm_names[0]) \
+            if isinstance(pspec, (QuditProcessorSpec, QubitProcessorSpec)) and len(pspec.povm_names) > 0 else None
+        has_dict_povm = isinstance(first_povm_spec, dict)
+        if isinstance(edesign.processor_spec, QubitProcessorSpec) and not has_dict_povm:
             #in this case we can use the original code for setting up the header string.
             nQubits = edesign.processor_spec.num_qubits
             
@@ -539,7 +545,7 @@ def write_empty_protocol_data(dirname, edesign, sparse="auto", clobber_ok=False)
                 nZeroCols = 2**nQubits
                 header_str = "## Columns = " + ", ".join([fstr.format(i) for i in range(nZeroCols)])
 
-        elif isinstance(edesign.processor_spec, QuditProcessorSpec) and not edesign.processor_spec.nonstd_povms:
+        elif isinstance(edesign.processor_spec, QuditProcessorSpec) and not has_dict_povm:
             if sparse == "auto":
                 sparse = bool( len(edesign.processor_spec.qudit_labels) > 3 or _np.any(_np.asarray(edesign.processor_spec.qudit_udims)>3))  # HARDCODED
             if sparse:
@@ -555,11 +561,10 @@ def write_empty_protocol_data(dirname, edesign, sparse="auto", clobber_ok=False)
                 qudit_strings = ("".join(qudit_string) + " count" for qudit_string in qudit_string_iterator)
                 header_str = "## Columns = " + ", ".join(qudit_strings)
                 nZeroCols = _np.prod(edesign.processor_spec.qudit_udims)
-        #If we do have a nonstd_povm for set for either of these we will assume for now
-        #that the outcome labels are all given by the keys of the dictionary describing
-        #the first POVM (note that means this also won't work for multiple POVMs at present.
-        elif isinstance(edesign.processor_spec, (QuditProcessorSpec, QubitProcessorSpec)) and edesign.processor_spec.nonstd_povms:
-            outcome_lbls= list(list(edesign.processor_spec.nonstd_povms.values())[0].keys())
+        #If the first POVM has a dict specifier we will assume for now that the outcome labels are all
+        #given by its keys (note that means this also won't work for multiple POVMs at present).
+        elif isinstance(edesign.processor_spec, (QuditProcessorSpec, QubitProcessorSpec)) and has_dict_povm:
+            outcome_lbls = list(first_povm_spec.keys())
             if sparse == "auto":
                 sparse = bool( len(outcome_lbls) > 81)  # HARDCODED (and for no particularly deep reason).
             if sparse:
