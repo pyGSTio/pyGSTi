@@ -1939,18 +1939,18 @@ def _ideal_povm_specifier(name, povm, basis, udims):
 
 def _rank_one_pure_factor(mx):
     """
-    Write a `d x d` matrix as `c * outer(u, u.conj())` with `u` a unit vector, returning `(c, u)`,
-    or `None` if the matrix isn't of that form.
+    Write a `d x d` matrix as `c * outer(u, u.conj())` with `c` real and `u` a unit vector, returning
+    `(c, u)`, or `None` if the matrix isn't Hermitian with exactly one nonzero eigenvalue.
     """
-    U, s, _ = _np.linalg.svd(mx)
-    if s[0] < _SPAM_SPEC_TOL or (len(s) > 1 and s[1] > _SPAM_SPEC_TOL):
+    if not _mt.is_hermitian(mx, _SPAM_SPEC_TOL):
         return None
-    u = U[:, 0]
-    c = u.conj() @ mx @ u
-    uu = _np.outer(u, u.conj())
-    if _np.linalg.norm(mx - c * uu) > _SPAM_SPEC_TOL:
+    evecs, evals, _ = _mt.eigendecomposition(mx.copy(), assume_hermitian=True)
+    magnitudes = _np.abs(evals)
+    k = int(_np.argmax(magnitudes))
+    others = _np.delete(magnitudes, k)
+    if magnitudes[k] < _SPAM_SPEC_TOL or _np.any(others > _SPAM_SPEC_TOL):
         return None
-    return c, u
+    return evals[k], evecs[:, k]
 
 
 def _ideal_instrument_specifier(name, instrument, basis, udims):
@@ -2018,10 +2018,10 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
             phi_vec = _np.outer(phi, phi.conj()).ravel()
             output = (M @ phi_vec).reshape(dim, dim)
             factor = _rank_one_pure_factor(output)
-            if factor is None or abs(factor[0].imag) > _SPAM_SPEC_TOL or factor[0].real < -_SPAM_SPEC_TOL:
+            if factor is None or factor[0] < -_SPAM_SPEC_TOL:
                 raise _not_ideal("member '%s' doesn't send each input state to a pure state" % k)
             c, psi = factor
-            psi = _np.sqrt(max(c.real, 0.0)) * psi
+            psi = _np.sqrt(max(c, 0.0)) * psi
             psi_vec = _np.outer(psi, psi.conj()).ravel()
             rebuilt += _np.outer(psi_vec, phi_vec.conj())
             terms.append((_np.real_if_close(psi), _np.real_if_close(phi)))
