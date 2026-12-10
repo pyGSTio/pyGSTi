@@ -1867,12 +1867,26 @@ def _computational_index_named_by(name, udims):
     (`"rho_<digits>"` or `"rho<int>"`), or `None` if the name isn't such a specifier.
     """
     if name.startswith('rho_') and name[len('rho_'):].isdigit():
-        digits = name[len('rho_'):]
-        strings = _computational_digit_strings(udims)
-        return strings.index(digits) if digits in strings else None
+        digits = tuple(map(int, name[len('rho_'):]))
+        if len(digits) == len(udims) and all(d < ud for d, ud in zip(digits, udims)):
+            return _np.ravel_multi_index(digits, udims)
     if name.startswith('rho') and name[len('rho'):].isdigit():
         return int(name[len('rho'):])
     return None
+
+
+def _spam_matrix(member, basis):
+    """Return a prep or effect matrix in the standard basis."""
+    if member.evotype.minimal_space == 'Hilbert':
+        ket = member.to_dense('Hilbert')
+        return _np.outer(ket, ket.conj())
+    return _bt.vec_to_stdmx(member.to_dense('HilbertSchmidt'), basis, keep_complex=True)
+
+
+def _is_computational_projector(mx, index):
+    residual = mx.copy()
+    residual[index, index] -= 1
+    return _np.linalg.norm(residual) < _SPAM_SPEC_TOL
 
 
 def _ideal_prep_specifier(name, prep, basis, udims):
@@ -1881,23 +1895,21 @@ def _ideal_prep_specifier(name, prep, basis, udims):
     specifies it.  Raises `ValueError` for a prep that isn't a pure state, as `create_processor_spec`
     does for a gate that isn't unitary.
     """
-    superket = prep.to_dense('HilbertSchmidt')
-    rho = _bt.vec_to_stdmx(superket, basis, keep_complex=True)
+    rho = _spam_matrix(prep, basis)
     trace_error = abs(_np.trace(rho) - 1.0)
     if not (_mt.is_projector(rho, _SPAM_SPEC_TOL) and trace_error < _SPAM_SPEC_TOL):
         raise ValueError(("State preparation '%s' is not a pure state, so it can't be written to a processor"
                           " specification, which holds only ideal (pure) state preparations.") % name)
+    diag = _np.real(_np.diag(rho))
+    i = int(_np.argmax(diag))
+    if _is_computational_projector(rho, i):
+        if _computational_index_named_by(name, udims) == i:
+            return None
+        return f'rho{i}'
+
     rho_real_if_close = _np.real_if_close(rho.copy())
     evecs, evals, _ = _mt.eigendecomposition(rho_real_if_close, assume_hermitian=True)
     psi = evecs[:, _np.argmax(evals)]
-
-    diag = _np.real(_np.diag(rho))
-    i = int(_np.argmax(diag))
-    if abs(diag[i] - 1.0) < _SPAM_SPEC_TOL:  # a computational-basis state
-        if _computational_index_named_by(name, udims) == i:
-            return None
-        return 'rho_' + _computational_digit_strings(udims)[i]
-
     # Fix the global phase so the largest-magnitude amplitude is real and positive.
     largest = psi[_np.argmax(_np.abs(psi))]
     psi = psi * _np.exp(-1j * _np.angle(largest))
@@ -1912,10 +1924,10 @@ def _ideal_povm_specifier(name, povm, basis, udims):
     `ValueError` for a POVM that isn't projective, as `create_processor_spec` does for a gate that
     isn't unitary.
     """
-    effects = {}
-    for elbl, effect in povm.items():
-        superket = effect.to_dense('HilbertSchmidt')
-        effects[str(elbl)] = _bt.vec_to_stdmx(superket, basis, keep_complex=True)
+    computational_spec = None if name in ('Mdefault', 'Mz') else 'Mz'
+    if isinstance(povm, _povm.ComputationalBasisPOVM) and povm.qubit_filter is None:
+        return computational_spec
+    effects = {str(elbl): _spam_matrix(effect, basis) for elbl, effect in povm.items()}
     dim = int(_np.prod(udims))
     completeness_error = _np.linalg.norm(sum(effects.values()) - _np.identity(dim))
     all_projectors = all(_mt.is_projector(E, _SPAM_SPEC_TOL) for E in effects.values())
@@ -1925,15 +1937,18 @@ def _ideal_povm_specifier(name, povm, basis, udims):
 
     strings = _computational_digit_strings(udims)
     is_computational = set(effects.keys()) == set(strings) and all(
-        abs(effects[s][i, i] - 1.0) < _SPAM_SPEC_TOL for i, s in enumerate(strings))
+        _is_computational_projector(effects[s], i) for i, s in enumerate(strings))
     if is_computational:
-        return None if name in ('Mdefault', 'Mz') else 'Mz'
+        return computational_spec
 
     spec = {}
     for elbl, E in effects.items():
         E_real_if_close = _np.real_if_close(E.copy())
         evecs, evals, _ = _mt.eigendecomposition(E_real_if_close, assume_hermitian=True)
         spec[elbl] = [_np.real_if_close(evecs[:, k]) for k in range(dim) if evals[k] > 0.5]
+        if not spec[elbl]:
+            raise ValueError(f"POVM '{name}' has a zero effect '{elbl}'. A processor spec requires at least "
+                             "one pure-state component for each effect.")
     return spec
 
 
@@ -2095,8 +2110,9 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
         The operators E_k E_l E_k = (E_l E_k)^† (E_l E_k) are positive semidefinite, and
         those with l ≠ k sum to zero, so each of them is zero and E_l E_k = 0.
 
-    In the other direction, an ideal instrument passes the tests whenever R is generic for
-    each of its members. We draw R once, from a seeded generator, so that the specifier is
+    The spec format requires at least one term per member, so we reject a member with zero
+    effect. An ideal instrument with nonzero effects passes the tests whenever R is generic
+    for each member. We draw R once, from a seeded generator, so that the specifier is
     reproducible. That one R is not generic for every instrument. When it isn't, W can hold
     an eigenvector that mixes U_J with U_K, so that φ = x + y with nonzero x ∈ U_J and
     y ∈ U_K. Then G(|φ⟩⟨φ|) = ‖x‖² Ψ_J + ‖y‖² Ψ_K has rank two, and test 3 rejects the
@@ -2161,6 +2177,9 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
             raise _not_ideal("member '%s' has an effect that isn't a projector" % k)
         evecs, evals, _ = _mt.eigendecomposition(effect, assume_hermitian=True)
         S = evecs[:, evals > 0.5]
+        if S.shape[1] == 0:
+            raise ValueError(f"Instrument '{name}' member '{k}' has a zero effect. A processor spec requires "
+                             "at least one measure-and-prepare term for each member.")
         # ^ A projector's eigenvalues are 0 and 1, and its eigenvectors for 1 span its range.
 
         # The input states are the columns of S W, where W diagonalizes A = S^† G^†(R) S. See (Eq. 4).

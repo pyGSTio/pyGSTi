@@ -228,12 +228,10 @@ class QuditProcessorSpec(ProcessorSpec):
             - dictionary: A dictionary whose keys are instrument effect labels, and whose values are specifiers used to construct the
               corresponding instrument effects. Instrument effect specifiers can take the following form:
               - numpy array: A numpy array corresponding to the dense representation of the instrument effect.
-              - lists of 2-tuples: Each tuple in this list of 2-tuples is such that the first element corresponds to a POVM effect
-                specifier (see `nonstd_povms` for supported options), and the second element is a state preparation specifier
-                (see `nonstd_preps` for supported options). These specifiers are used to construct appropriate effect and preparation
-                representations which are then have their outer product taken. This is done for each 2-tuple, and the outer products are
-                then summed to get the overall instrument effect. In the case where there is only a single 2-tuple for an instrument effect
-                this tuple can be used directly as the dictionary value (w/o being wrapped in a list) for convenience.
+              - A list of pairs ``(output_state, measured_state)`` specifies a sum of measure-and-prepare terms.
+                For example, ``[('0', '1')]`` measures the input against |1> and prepares |0> on that outcome.
+                Both positions accept state vectors and computational-basis digit strings. For prefixed strings,
+                the output position uses effect syntax (e.g. ``E0``) and the measured position uses prep syntax (e.g. ``rho1``).
 
         qubit_labels : list or tuple, optional
             The labels (integers or strings) of the qubits.  If `None`, then the integers starting with zero are used.
@@ -445,7 +443,7 @@ class QuditProcessorSpec(ProcessorSpec):
             elif isinstance(obj, dict) and "module" in obj:  # then a NicelySerializable object
                 return _NicelySerializable.from_nice_serialization(obj)
             elif isinstance(obj, list):
-                def _is_rank1_term(t):  # a serialized (effect, prep) pair: each a string or a 1D encoded vector
+                def _is_rank1_term(t):  # a serialized (output, measured) pair: each a string or a 1D encoded vector
                     return isinstance(t, (list, tuple)) and len(t) == 2 and all(
                         isinstance(x, str) or (isinstance(x, list) and not any(isinstance(y, list) for y in x))
                         for x in t)
@@ -1092,12 +1090,10 @@ class QubitProcessorSpec(QuditProcessorSpec):
             - dictionary: A dictionary whose keys are instrument effect labels, and whose values are specifiers used to construct the
                 corresponding instrument effects. Instrument effect specifiers can take the following form:
                 - numpy array: A numpy array corresponding to the dense representation of the instrument effect.
-                - lists of 2-tuples: Each tuple in this list of 2-tuples is such that the first element corresponds to a POVM effect
-                specifier (see `nonstd_povms` for supported options), and the second element is a state preparation specifier
-                (see `nonstd_preps` for supported options). These specifiers are used to construct appropriate effect and preparation
-                representations which are then have their outer product taken. This is done for each 2-tuple, and the outer products are
-                then summed to get the overall instrument effect. In the case where there is only a single 2-tuple for an instrument effect
-                this tuple can be used directly as the dictionary value (w/o being wrapped in a list) for convenience.
+                - A list of pairs ``(output_state, measured_state)`` specifies a sum of measure-and-prepare terms.
+                  For example, ``[('0', '1')]`` measures the input against |1> and prepares |0> on that outcome.
+                  Both positions accept state vectors and computational-basis digit strings. For prefixed strings,
+                  the output position uses effect syntax (e.g. ``E0``) and the measured position uses prep syntax (e.g. ``rho1``).
 
         aux_info : dict, optional
             Any additional information that should be attached to this processor spec.

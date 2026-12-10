@@ -8,10 +8,10 @@ from pygsti.baseobjs import Label
 from pygsti.circuits import Circuit
 from pygsti.io import write_empty_protocol_data
 from pygsti.modelmembers.instruments import Instrument
-from pygsti.modelmembers.povms import create_from_pure_vectors
+from pygsti.modelmembers.povms import create_from_dmvecs, create_from_pure_vectors
 from pygsti.modelpacks import smq1Q_XY, smq2Q_XYICNOT
 from pygsti.models import modelconstruction as mc
-from pygsti.processors import QubitProcessorSpec
+from pygsti.processors import QubitProcessorSpec, QuditProcessorSpec
 from pygsti.protocols import GateSetTomographyDesign
 from pygsti.tools import change_basis, vec_to_stdmx
 
@@ -19,7 +19,7 @@ from ..util import BaseCase, with_temp_path
 
 
 def _round_trip(pspec):
-    return QubitProcessorSpec.from_nice_serialization(pspec.to_nice_serialization())
+    return type(pspec).from_nice_serialization(pspec.to_nice_serialization())
 
 
 class SpamInProcessorSpecTester(BaseCase):
@@ -44,7 +44,7 @@ class SpamInProcessorSpecTester(BaseCase):
 
         self.assertEqual(tuple(pspec.prep_names), ('rho0', 'rho1'))
         self.assertEqual(tuple(pspec.povm_names), ('Mfoo', 'Mx'))
-        self.assertEqual(pspec.nonstd_preps, {'rho1': 'rho_0'})
+        self.assertEqual(pspec.nonstd_preps, {'rho1': 'rho0'})
         self.assertEqual(pspec.nonstd_povms['Mfoo'], 'Mz')
         mx = pspec.nonstd_povms['Mx']
         self.assertEqual(set(mx.keys()), {'p', 'm'})
@@ -60,6 +60,52 @@ class SpamInProcessorSpecTester(BaseCase):
                 self.assertEqual(set(expected.keys()), set(actual.keys()))
                 for k in expected:
                     self.assertAlmostEqual(expected[k], actual[k])
+
+    def test_statevec_computational_spam(self):
+        pspec = QubitProcessorSpec(2, ['Gxpi2'], geometry='line', nonstd_preps={'rho0': 'rho2'},
+                                   povm_names=['Mread'], nonstd_povms={'Mread': 'Mz'})
+        for evotype in ('statevec', 'statevec_slow'):
+            with self.subTest(evotype=evotype):
+                mdl = mc.create_explicit_model(pspec, evotype=evotype)
+                spec = _round_trip(mdl.create_processor_spec())
+                self.assertEqual(spec.prep_specifier('rho0'), 'rho2')
+                self.assertEqual(spec.povm_specifier('Mread'), 'Mz')
+                rebuilt = mc.create_explicit_model(spec, evotype=evotype)
+                self.assertArraysAlmostEqual(rebuilt.preps['rho0'].to_dense(), mdl.preps['rho0'].to_dense())
+
+    def test_small_rotations_survive_round_trip(self):
+        theta = 8e-4
+        c, s = np.cos(theta), np.sin(theta)
+        state = np.array([c, s])
+        povm = {'0': state, '1': np.array([-s, c])}
+        circuit = Circuit([('Gypi2', 0)], line_labels=(0,))
+        for kwargs in (dict(nonstd_preps={'rho0': state}), dict(nonstd_povms={'Mdefault': povm})):
+            with self.subTest(member=next(iter(kwargs))):
+                mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gypi2'], **kwargs), ideal_spam_type='full')
+                rebuilt = mc.create_explicit_model(_round_trip(mdl.create_processor_spec()), ideal_spam_type='full')
+                self.assertAlmostEqual(rebuilt.probabilities(circuit)['0'], mdl.probabilities(circuit)['0'], places=12)
+
+    def test_computational_prep_indices(self):
+        qubit = QubitProcessorSpec(1, ['Gxpi2'], prep_names=['rho0', 'rho_1'],
+                                   nonstd_preps={'rho0': 'rho1', 'rho_1': 'rho1'})
+        qudit = QuditProcessorSpec([0], [11], [], prep_names=['rho_10'], nonstd_preps={'rho_10': 'rho10'},
+                                   povm_names=[])
+        for pspec, kwargs in ((qubit, dict(ideal_spam_type='tensor product static')),
+                              (qudit, dict(basis='gm', ideal_spam_type='full'))):
+            with self.subTest(dim=pspec.qudit_udims):
+                mdl = mc.create_explicit_model(pspec, **kwargs)
+                spec = _round_trip(mdl.create_processor_spec())
+                rebuilt = mc.create_explicit_model(spec, **kwargs)
+                for name in pspec.prep_names:
+                    self.assertArraysAlmostEqual(mdl.preps[name].to_dense(), rebuilt.preps[name].to_dense())
+
+    def test_zero_povm_effect_raises_at_export(self):
+        mdl = smq1Q_XY.target_model('full')
+        effects = {k: effect.to_dense() for k, effect in mdl.povms['Mdefault'].items()}
+        effects['erasure'] = np.zeros_like(effects['0'])
+        mdl.povms['Mdefault'] = create_from_dmvecs(effects, 'full', mdl.basis, state_space=mdl.state_space)
+        with self.assertRaisesRegex(ValueError, "POVM 'Mdefault' has a zero effect 'erasure'"):
+            mdl.create_processor_spec()
 
     def test_non_ideal_spam_raises(self):
         # Mirrors the error for a gate that isn't unitary.
@@ -148,6 +194,23 @@ class InstrumentsInProcessorSpecTester(BaseCase):
             pspec = QubitProcessorSpec(nq, ['Gxpi2'], geometry='line', instrument_names=[name],
                                        nonstd_instruments={name: spec})
             self.assertSameInstruments(*self._round_trip_model(pspec))
+
+    def test_prefixed_measure_and_reset_pair(self):
+        pspec = QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Ireset'],
+                                   nonstd_instruments={'Ireset': {'one': [('E0', 'rho1')]}})
+        mdl = mc.create_explicit_model(pspec)
+        m = mdl.instruments['Ireset']['one'].to_dense()
+        zero, one = (mdl.povms['Mdefault'][k].to_dense().ravel() for k in ('0', '1'))
+        self.assertArraysAlmostEqual(m @ one, zero)
+        self.assertArraysAlmostEqual(m @ zero, np.zeros_like(zero))
+
+    def test_zero_instrument_member_raises_at_export(self):
+        mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Iz']))
+        members = {k: member.to_dense() for k, member in mdl.instruments['Iz'].items()}
+        members['erasure'] = np.zeros_like(members['0'])
+        mdl.instruments['Iz'] = Instrument(members)
+        with self.assertRaisesRegex(ValueError, "Instrument 'Iz' member 'erasure' has a zero effect"):
+            mdl.create_processor_spec()
 
     def test_non_ideal_instruments_raise(self):
         mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Iz']))

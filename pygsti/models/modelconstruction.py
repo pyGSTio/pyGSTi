@@ -935,7 +935,7 @@ def _create_explicit_model(processor_spec, modelnoise, custom_gates=None, evotyp
                             index = _np.dot(inc, list(map(int, bydigit_index)))
                             v[index] = 1.0
                         elif is_prep and spec.startswith("rho") and spec[len('rho'):].isdigit():
-                            index = int(effect_spec[len('rho'):])
+                            index = int(spec[len('rho'):])
                             assert (0 <= index < state_space.udim), \
                                 "Index in '%s' out of bounds for state space with udim %d" % (spec, state_space.udim)
                             v = _np.zeros(state_space.udim); v[index] = 1.0
@@ -1182,11 +1182,12 @@ def _create_spam_layers(processor_spec, modelnoise, local_noise,
                 return _state.create_from_pure_vector(v, vectype, basis, evotype, state_space=None)
 
             if isinstance(prep_spec, str):
-                if prep_spec.startswith('rho_') and \
-                    all([l in [str(j) for j in processor_spec.qudit_udims[i]] for i,l in enumerate(prep_spec[len('rho_'):])]):
+                if prep_spec.startswith('rho_') and prep_spec[len('rho_'):].isdigit():
                     bydigit_index = prep_spec[len('rho_'):]
                     assert (len(bydigit_index) == num_qudits), \
                         "Wrong number of qudits in '%s': expected %d" % (prep_spec, num_qudits)
+                    if any(int(digit) >= udim for digit, udim in zip(bydigit_index, processor_spec.qudit_udims)):
+                        raise ValueError(f"Qudit index out of bounds in '{prep_spec}'")
                     prep_factors = [_create_ideal_1Q_prep(udim, int(l))
                                     for udim, l in zip(processor_spec.qudit_udims, bydigit_index)]
                 elif prep_spec.startswith("rho") and prep_spec[len('rho'):].isdigit():
