@@ -2,14 +2,17 @@
 `ExplicitOpModel.create_processor_spec` carries the model's state preparations and POVMs into
 the processor specification, as ideal (pure / projective) specifiers.
 """
+import json
+
 import numpy as np
+import pytest
 
 from pygsti.baseobjs import Label
 from pygsti.circuits import Circuit
 from pygsti.io import write_empty_protocol_data
 from pygsti.modelmembers.instruments import Instrument
 from pygsti.modelmembers.povms import create_from_dmvecs, create_from_pure_vectors
-from pygsti.modelpacks import smq1Q_XY, smq2Q_XYICNOT
+from pygsti.modelpacks import smq1Q_XY, smq2Q_XYI1, smq2Q_XYI2, smq2Q_XYICNOT
 from pygsti.models import modelconstruction as mc
 from pygsti.processors import QubitProcessorSpec, QuditProcessorSpec
 from pygsti.protocols import GateSetTomographyDesign
@@ -19,7 +22,7 @@ from ..util import BaseCase, with_temp_path
 
 
 def _round_trip(pspec):
-    return type(pspec).from_nice_serialization(pspec.to_nice_serialization())
+    return type(pspec).from_nice_serialization(json.loads(json.dumps(pspec.to_nice_serialization())))
 
 
 class SpamInProcessorSpecTester(BaseCase):
@@ -32,6 +35,22 @@ class SpamInProcessorSpecTester(BaseCase):
             self.assertEqual(tuple(pspec.povm_names), ('Mdefault',))
             self.assertEqual(pspec.nonstd_preps, {})
             self.assertEqual(pspec.nonstd_povms, {})
+
+    def test_single_active_qubit_design_round_trip(self):
+        labels = ('Qleft', 'Qright')
+        for pack, active, flipped in ((smq2Q_XYI1, labels[0], '10'), (smq2Q_XYI2, labels[1], '01')):
+            target = pack.target_model('static', qubit_labels=labels)
+            design = pack.create_gst_experiment_design(1, qubit_labels=labels, verbosity=0)
+            rebuilt = mc.create_explicit_model(_round_trip(design.processor_spec))
+            for gate in ('Gxpi2', 'Gypi2'):
+                with self.subTest(active=active, gate=gate):
+                    circuit = Circuit([(gate, active)] * 2, line_labels=labels)
+                    expected = target.probabilities(circuit)
+                    actual = rebuilt.probabilities(circuit)
+                    self.assertEqual(set(actual), set(expected))
+                    for outcome in expected:
+                        self.assertAlmostEqual(actual[outcome], expected[outcome])
+                    self.assertAlmostEqual(actual[flipped], 1.0)
 
     def test_names_and_specifiers_are_carried(self):
         tm = smq1Q_XY.target_model('static')
@@ -72,6 +91,14 @@ class SpamInProcessorSpecTester(BaseCase):
                 self.assertEqual(spec.povm_specifier('Mread'), 'Mz')
                 rebuilt = mc.create_explicit_model(spec, evotype=evotype)
                 self.assertArraysAlmostEqual(rebuilt.preps['rho0'].to_dense(), mdl.preps['rho0'].to_dense())
+
+    def test_stabilizer_computational_preps(self):
+        pytest.importorskip('pygsti.evotypes.stabilizer')
+        pspec = QubitProcessorSpec(1, ['Gxpi2'], prep_names=['rho0', 'rho2'], nonstd_preps={'rho2': 'rho1'})
+        model = mc.create_explicit_model(pspec, evotype='stabilizer', ideal_gate_type='static clifford')
+        exported = _round_trip(model.create_processor_spec())
+        self.assertEqual(tuple(exported.prep_names), ('rho0', 'rho2'))
+        self.assertEqual(exported.nonstd_preps, {'rho2': 'rho1'})
 
     def test_small_rotations_survive_round_trip(self):
         theta = 8e-4
@@ -203,6 +230,12 @@ class InstrumentsInProcessorSpecTester(BaseCase):
         zero, one = (mdl.povms['Mdefault'][k].to_dense().ravel() for k in ('0', '1'))
         self.assertArraysAlmostEqual(m @ one, zero)
         self.assertArraysAlmostEqual(m @ zero, np.zeros_like(zero))
+
+    def test_empty_instrument_raises_at_export(self):
+        mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2']))
+        mdl.instruments['Iempty'] = Instrument({}, evotype=mdl.evotype, state_space=mdl.state_space)
+        with self.assertRaisesRegex(ValueError, "Instrument 'Iempty'.*not trace preserving"):
+            mdl.create_processor_spec()
 
     def test_zero_instrument_member_raises_at_export(self):
         mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Iz']))

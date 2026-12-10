@@ -1612,7 +1612,12 @@ class ExplicitOpModel(_mdl.OpModel):
         """
         Create a processor specification from this model with the given qudit labels.
 
-        Currently this only works for models on qudits.
+        The specification records the names and ideal actions of the model's gates,
+        preparations, POVMs and instruments on a qudit register. Preparations must
+        be pure, and each POVM must be a complete set of nonzero projectors.
+        Each instrument must be trace preserving and admit a measure-and-prepare
+        decomposition with pure outputs and orthonormal measured inputs, with at
+        least one term per outcome.
 
         Parameters
         ----------
@@ -1623,6 +1628,12 @@ class ExplicitOpModel(_mdl.OpModel):
         Returns
         -------
         QuditProcessorSpec or QubitProcessorSpec
+
+        Raises
+        ------
+        ValueError
+            If a gate is nonunitary or a preparation, POVM or instrument cannot be
+            expressed in the supported ideal form.
         """
         from pygsti.processors import QubitProcessorSpec as _QubitProcessorSpec
         from pygsti.processors import QuditProcessorSpec as _QuditProcessorSpec
@@ -1861,18 +1872,16 @@ def _computational_digit_strings(udims):
     return [''.join(map(str, digits)) for digits in _itertools.product(*[range(ud) for ud in udims])]
 
 
-def _computational_index_named_by(name, udims):
-    """
-    The standard-basis index that a processor spec reads from a prep *name* used as its own specifier
-    (`"rho_<digits>"` or `"rho<int>"`), or `None` if the name isn't such a specifier.
-    """
+def _computational_prep_specifier(name, index, udims):
+    """Return a flat-index specifier, or None if the prep name already denotes this basis state."""
     if name.startswith('rho_') and name[len('rho_'):].isdigit():
         digits = tuple(map(int, name[len('rho_'):]))
-        if len(digits) == len(udims) and all(d < ud for d, ud in zip(digits, udims)):
-            return _np.ravel_multi_index(digits, udims)
-    if name.startswith('rho') and name[len('rho'):].isdigit():
-        return int(name[len('rho'):])
-    return None
+        if digits == _np.unravel_index(index, udims):
+            return None
+    elif name.startswith('rho') and name[len('rho'):].isdigit():
+        if int(name[len('rho'):]) == index:
+            return None
+    return f'rho{index}'
 
 
 def _spam_matrix(member, basis):
@@ -1895,6 +1904,10 @@ def _ideal_prep_specifier(name, prep, basis, udims):
     specifies it.  Raises `ValueError` for a prep that isn't a pure state, as `create_processor_spec`
     does for a gate that isn't unitary.
     """
+    if isinstance(prep, _state.ComputationalBasisState):
+        index = _np.ravel_multi_index(tuple(prep._zvals), udims)
+        return _computational_prep_specifier(name, index, udims)
+
     rho = _spam_matrix(prep, basis)
     trace_error = abs(_np.trace(rho) - 1.0)
     if not (_mt.is_projector(rho, _SPAM_SPEC_TOL) and trace_error < _SPAM_SPEC_TOL):
@@ -1903,9 +1916,7 @@ def _ideal_prep_specifier(name, prep, basis, udims):
     diag = _np.real(_np.diag(rho))
     i = int(_np.argmax(diag))
     if _is_computational_projector(rho, i):
-        if _computational_index_named_by(name, udims) == i:
-            return None
-        return f'rho{i}'
+        return _computational_prep_specifier(name, i, udims)
 
     rho_real_if_close = _np.real_if_close(rho.copy())
     evecs, evals, _ = _mt.eigendecomposition(rho_real_if_close, assume_hermitian=True)
@@ -2147,6 +2158,8 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
         return vec.reshape(dim, dim)
 
     # Test 1.
+    if not members:
+        raise _not_ideal("is empty and therefore is not trace preserving")
     identity = _np.identity(dim)
     total_effect = _adjoint_on(sum(members.values()), identity)
     if _np.linalg.norm(total_effect - identity) > _SPAM_SPEC_TOL:
