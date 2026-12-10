@@ -1,6 +1,38 @@
+import numpy as np
+
+from pygsti.circuits import Circuit
 from pygsti.circuits.circuitconstruction import to_circuits
-from pygsti.modelpacks import smq1Q_XYZI, smq2Q_XYICPHASE
+from pygsti.modelpacks import smq1Q_XYZI, smq2Q_XYI, smq2Q_XYI1, smq2Q_XYI2, smq2Q_XYICPHASE
+from pygsti.tools import vec_to_stdmx
 from ..util import BaseCase
+
+
+class SingleActiveQubitModelpackTester(BaseCase):
+    def test_joint_readout(self):
+        outcomes = ('00', '01', '10', '11')
+        for pack in (smq2Q_XYI1, smq2Q_XYI2):
+            with self.subTest(pack=type(pack).__module__):
+                model = pack.target_model('static')
+                povm = model.povms['Mdefault']
+                self.assertEqual(tuple(povm), outcomes)
+                for i, outcome in enumerate(outcomes):
+                    effect = vec_to_stdmx(povm[outcome].to_dense(), model.basis)
+                    np.testing.assert_allclose(effect, np.diag(np.eye(4)[i]), atol=1e-12)
+
+    def test_rotations_on_declared_qubit(self):
+        for labels in ((0, 1), ('Qleft', 'Qright')):
+            reference = smq2Q_XYI.target_model('static', qubit_labels=labels)
+            for pack, active, flipped in ((smq2Q_XYI1, 0, '10'), (smq2Q_XYI2, 1, '01')):
+                model = pack.target_model('static', qubit_labels=labels)
+                for name in ('Gxpi2', 'Gypi2'):
+                    gate = (name, labels[active])
+                    with self.subTest(labels=labels, gate=gate):
+                        np.testing.assert_allclose(model.operations[gate].to_dense(),
+                                                   reference.operations[gate].to_dense(), atol=1e-12)
+                        circuit = Circuit([gate, gate], line_labels=labels)
+                        probs = model.probabilities(circuit)
+                        self.assertAlmostEqual(sum(probs.values()), 1.0)
+                        self.assertAlmostEqual(probs[flipped], 1.0)
 
 
 class ModelpackBase:

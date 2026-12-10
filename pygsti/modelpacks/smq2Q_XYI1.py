@@ -90,8 +90,7 @@ class _Module(GSTModelPack, RBModelPack):
     def _target_model(self, sslbls, **kwargs):
         return self._build_explicit_target_model(
             sslbls, [(), ('Gxpi2', 0), ('Gypi2', 0)],
-            ['I({0})', 'X(pi/2,{0})', 'Y(pi/2,{0})'],
-            effect_labels=['0', '1'], effect_expressions=['0', '1'], **kwargs)
+            ['I({0}):I({1})', 'X(pi/2,{0})', 'Y(pi/2,{0})'], **kwargs)
 
 
 import sys
