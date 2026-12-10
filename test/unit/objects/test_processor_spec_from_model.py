@@ -208,14 +208,14 @@ class InstrumentsInProcessorSpecTester(BaseCase):
         pp, mm, pm, mp = np.kron(p, p), np.kron(m, m), np.kron(p, m), np.kron(m, p)
         cases = [
             # measure, then reset to |0> (one term per member)
-            (1, 'Ireset', {'p0': [('0', '0')], 'p1': [('0', '1')]}),
+            (1, 'Ireset', {'p0': [('0', '0')], 'p1': [('1', '0')]}),
             # Z-parity: two terms per member
             (2, 'Iparity', {'even': [('00', '00'), ('11', '11')], 'odd': [('01', '01'), ('10', '10')]}),
             # X-parity: as above in a rotated basis, where the terms' weights are degenerate
             (2, 'Ixparity', {'even': [(pp, pp), (mm, mm)], 'odd': [(pm, pm), (mp, mp)]}),
             # Z-parity, then reset: a member's terms share an output, so their input states are only
             # determined up to a change of basis within their span
-            (2, 'Iparityreset', {'even': [('00', '00'), ('00', '11')], 'odd': [('01', '01'), ('01', '10')]}),
+            (2, 'Iparityreset', {'even': [('00', '00'), ('11', '00')], 'odd': [('01', '01'), ('10', '01')]}),
         ]
         for nq, name, spec in cases:
             pspec = QubitProcessorSpec(nq, ['Gxpi2'], geometry='line', instrument_names=[name],
@@ -223,13 +223,36 @@ class InstrumentsInProcessorSpecTester(BaseCase):
             self.assertSameInstruments(*self._round_trip_model(pspec))
 
     def test_prefixed_measure_and_reset_pair(self):
-        pspec = QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Ireset'],
-                                   nonstd_instruments={'Ireset': {'one': [('E0', 'rho1')]}})
-        mdl = mc.create_explicit_model(pspec)
-        m = mdl.instruments['Ireset']['one'].to_dense()
+        for member_spec in (('E1', 'rho0'), [('E1', 'rho0')]):
+            with self.subTest(spec=member_spec):
+                pspec = QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Ireset'],
+                                           nonstd_instruments={'Ireset': {'one': member_spec}})
+                for spec in (pspec, _round_trip(pspec)):
+                    mdl = mc.create_explicit_model(spec)
+                    member = mdl.instruments['Ireset']['one'].to_dense()
+                    zero, one = (mdl.povms['Mdefault'][k].to_dense().ravel() for k in ('0', '1'))
+                    self.assertArraysAlmostEqual(member @ one, zero)
+                    self.assertArraysAlmostEqual(member @ zero, np.zeros_like(zero))
+
+    def test_exported_reset_pair_has_measured_state_first(self):
+        mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2']))
         zero, one = (mdl.povms['Mdefault'][k].to_dense().ravel() for k in ('0', '1'))
-        self.assertArraysAlmostEqual(m @ one, zero)
-        self.assertArraysAlmostEqual(m @ zero, np.zeros_like(zero))
+        mdl.instruments['Ireset'] = Instrument({'zero': np.outer(zero, zero), 'one': np.outer(zero, one)})
+        pairs = mdl.create_processor_spec().instrument_specifier('Ireset')
+        (measured, prepared), = pairs['one']
+        self.assertArraysAlmostEqual(np.outer(measured, measured.conj()), np.diag([0, 1]))
+        self.assertArraysAlmostEqual(np.outer(prepared, prepared.conj()), np.diag([1, 0]))
+
+    def test_unread_y_measurement_preserves_y_eigenstates(self):
+        y_plus = np.array([1, 1j]) / np.sqrt(2)
+        y_minus = y_plus.conj()
+        spec = {'unread': [(y_plus, y_plus), (y_minus, y_minus)]}
+        pspec = QubitProcessorSpec(1, [], prep_names=(), povm_names=(), instrument_names=['Iy'],
+                                   nonstd_instruments={'Iy': spec})
+        member = mc.create_explicit_model(pspec, basis='std').instruments['Iy']['unread'].to_dense()
+        for state in (y_plus, y_minus):
+            projector = np.outer(state, state.conj()).ravel()
+            self.assertArraysAlmostEqual(member @ projector, projector)
 
     def test_empty_instrument_raises_at_export(self):
         mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2']))
@@ -266,7 +289,7 @@ class InstrumentSpecSerializationTester(BaseCase):
 
     def test_single_term_members(self):
         # A member given by one (effect, prep) pair used to come back as a dense operator.
-        spec = {'p0': [('0', '0')], 'p1': [('0', '1')]}
+        spec = {'p0': [('0', '0')], 'p1': [('1', '0')]}
         pspec = QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Ireset'], nonstd_instruments={'Ireset': spec})
         loaded = _round_trip(pspec)
         self.assertEqual(loaded.instrument_specifier('Ireset'), spec)

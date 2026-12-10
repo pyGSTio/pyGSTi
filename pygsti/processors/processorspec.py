@@ -228,10 +228,10 @@ class QuditProcessorSpec(ProcessorSpec):
             - dictionary: A dictionary whose keys are instrument effect labels, and whose values are specifiers used to construct the
               corresponding instrument effects. Instrument effect specifiers can take the following form:
               - numpy array: A numpy array corresponding to the dense representation of the instrument effect.
-              - A list of pairs ``(output_state, measured_state)`` specifies a sum of measure-and-prepare terms.
-                For example, ``[('0', '1')]`` measures the input against |1> and prepares |0> on that outcome.
-                Both positions accept state vectors and computational-basis digit strings. For prefixed strings,
-                the output position uses effect syntax (e.g. ``E0``) and the measured position uses prep syntax (e.g. ``rho1``).
+              - A list of pairs ``(measured_effect, prepared_state)`` specifies a sum of measure-and-prepare terms.
+                For example, ``[('E1', 'rho0')]`` detects |1> and prepares |0> on that outcome.
+                Both positions accept state vectors and computational-basis digit strings. A single pair may be given
+                directly as a tuple.
 
         qubit_labels : list or tuple, optional
             The labels (integers or strings) of the qubits.  If `None`, then the integers starting with zero are used.
@@ -364,6 +364,8 @@ class QuditProcessorSpec(ProcessorSpec):
 
         def _serialize_instrument_member(obj):
             if isinstance(obj, str): return obj
+            if isinstance(obj, tuple) and obj and isinstance(obj[0], (str, _np.ndarray)):
+                obj = [obj]
             #if isinstance(obj, _NicelySerializable): return obj.to_nice_serialization()
             if isinstance(obj, (list, tuple)):
                 assert(all([isinstance(rank1op_spec, (list, tuple)) and len(rank1op_spec) == 2
@@ -443,7 +445,7 @@ class QuditProcessorSpec(ProcessorSpec):
             elif isinstance(obj, dict) and "module" in obj:  # then a NicelySerializable object
                 return _NicelySerializable.from_nice_serialization(obj)
             elif isinstance(obj, list):
-                def _is_rank1_term(t):  # a serialized (output, measured) pair: each a string or a 1D encoded vector
+                def _is_rank1_term(t):  # a serialized (effect, prep) pair: each a string or a 1D encoded vector
                     return isinstance(t, (list, tuple)) and len(t) == 2 and all(
                         isinstance(x, str) or (isinstance(x, list) and not any(isinstance(y, list) for y in x))
                         for x in t)
@@ -1090,10 +1092,10 @@ class QubitProcessorSpec(QuditProcessorSpec):
             - dictionary: A dictionary whose keys are instrument effect labels, and whose values are specifiers used to construct the
                 corresponding instrument effects. Instrument effect specifiers can take the following form:
                 - numpy array: A numpy array corresponding to the dense representation of the instrument effect.
-                - A list of pairs ``(output_state, measured_state)`` specifies a sum of measure-and-prepare terms.
-                  For example, ``[('0', '1')]`` measures the input against |1> and prepares |0> on that outcome.
-                  Both positions accept state vectors and computational-basis digit strings. For prefixed strings,
-                  the output position uses effect syntax (e.g. ``E0``) and the measured position uses prep syntax (e.g. ``rho1``).
+                - A list of pairs ``(measured_effect, prepared_state)`` specifies a sum of measure-and-prepare terms.
+                  For example, ``[('E1', 'rho0')]`` detects |1> and prepares |0> on that outcome.
+                  Both positions accept state vectors and computational-basis digit strings. A single pair may be given
+                  directly as a tuple.
 
         aux_info : dict, optional
             Any additional information that should be attached to this processor spec.

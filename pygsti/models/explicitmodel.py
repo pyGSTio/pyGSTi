@@ -1984,8 +1984,8 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
     The processor-spec specifier for an ideal instrument, or `None` when `name` already specifies it.
 
     The computational-basis instrument on qubits gets the string specifier `'Iz'`. Any other ideal
-    instrument gets a dict mapping each member label to a list of `(psi, phi)` pairs of state
-    vectors, output state first, which is the order `create_explicit_model` reads them in. Raises
+    instrument gets a dict mapping each member label to a list of `(phi, psi)` pairs of state
+    vectors, with the measured state first and the prepared state second. Raises
     `ValueError` for an instrument that isn't ideal, as `create_processor_spec` does for a gate
     that isn't unitary.
 
@@ -2012,7 +2012,7 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
         G_k(ρ) = Σ_j ⟨φ_kj| ρ |φ_kj⟩ |ψ_kj⟩⟨ψ_kj|       for all k and all ρ ∈ M[H].       (Eq. 1)
 
     In words: measure in the basis {φ_kj} and, on finding φ_kj, report outcome k and prepare
-    the state ψ_kj. The specifier for member k is the list of its pairs (ψ_kj, φ_kj).
+    the state ψ_kj. The specifier for member k is the list of its pairs (φ_kj, ψ_kj).
 
     Nothing is lost by requiring the ψ_kj to be unit vectors. The effects of (Eq. 1) sum to
     Σ_kj ‖ψ_kj‖² |φ_kj⟩⟨φ_kj|, and trace preservation requires that sum to be 1.
@@ -2097,7 +2097,7 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
       2. Each effect E is an orthogonal projector.
       3. For each column φ of S W, we have G(|φ⟩⟨φ|) = c |u⟩⟨u| for some unit vector u and
          some scalar c ≥ 0. We set ψ = √c u.
-      4. G(ρ) = Σ ⟨φ| ρ |φ⟩ |ψ⟩⟨ψ| for all ρ ∈ M[H], summing over the pairs (ψ, φ) of test 3.
+      4. G(ρ) = Σ ⟨φ| ρ |φ⟩ |ψ⟩⟨ψ| for all ρ ∈ M[H], summing over the pairs (φ, ψ) of test 3.
 
     Test 4 is not implied by the others. If P is a projector of rank two, then the map
     G(ρ) = P ρ P passes tests 2 and 3 as a member of an instrument (with ψ = φ) and fails
@@ -2214,7 +2214,7 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
             psi = _np.sqrt(max(c, 0.0)) * u
             psi_vec = _np.outer(psi, psi.conj()).ravel()   # vec(Ψ)
             rebuilt += _np.outer(psi_vec, phi_vec.conj())  # vec(Ψ) vec(Φ)^†
-            terms.append((_np.real_if_close(psi), _np.real_if_close(phi)))
+            terms.append((_np.real_if_close(phi), _np.real_if_close(psi)))
 
         # Test 4.
         if _np.linalg.norm(rebuilt - M) > _SPAM_SPEC_TOL:
