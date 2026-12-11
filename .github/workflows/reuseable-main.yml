@@ -159,6 +159,9 @@ jobs:
       # and the import check below must BOTH succeed -- a broken `ml` extra still fails the
       # job rather than degrading to a skip.
       if: ${{ inputs.run-extra-tests == 'true' }}
+      # bash on every runner (Git Bash on Windows); the Windows default shell is pwsh,
+      # which cannot parse `set -euo pipefail` or the POSIX `if ...; then` block below.
+      shell: bash
       run: |
         set -euo pipefail
         if uv pip install --system --dry-run tensorflow >/dev/null 2>&1; then
