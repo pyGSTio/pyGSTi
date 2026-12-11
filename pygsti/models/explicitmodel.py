@@ -1909,21 +1909,19 @@ def _ideal_prep_specifier(name, prep, basis, udims):
         return _computational_prep_specifier(name, index, udims)
 
     rho = _spam_matrix(prep, basis)
-    trace_error = abs(_np.trace(rho) - 1.0)
-    if not (_mt.is_projector(rho, _SPAM_SPEC_TOL) and trace_error < _SPAM_SPEC_TOL):
-        raise ValueError(("State preparation '%s' is not a pure state, so it can't be written to a processor"
-                          " specification, which holds only ideal (pure) state preparations.") % name)
     diag = _np.real(_np.diag(rho))
     i = int(_np.argmax(diag))
     if _is_computational_projector(rho, i):
         return _computational_prep_specifier(name, i, udims)
 
-    rho_real_if_close = _np.real_if_close(rho.copy())
-    evecs, evals, _ = _mt.eigendecomposition(rho_real_if_close, assume_hermitian=True)
-    psi = evecs[:, _np.argmax(evals)]
-    # Fix the global phase so the largest-magnitude amplitude is real and positive.
-    largest = psi[_np.argmax(_np.abs(psi))]
-    psi = psi * _np.exp(-1j * _np.angle(largest))
+    try:
+        psi = _ot.dmvec_to_state(rho.ravel(), tol=_SPAM_SPEC_TOL).ravel()
+    except ValueError:
+        psi = None
+    if (psi is None or abs(_np.trace(rho) - 1.0) >= _SPAM_SPEC_TOL
+            or abs(_np.vdot(psi, psi).real - 1.0) >= _SPAM_SPEC_TOL):
+        raise ValueError(("State preparation '%s' is not a pure state, so it can't be written to a processor"
+                          " specification, which holds only ideal (pure) state preparations.") % name)
     return _np.real_if_close(psi)
 
 
@@ -1954,6 +1952,10 @@ def _ideal_povm_specifier(name, povm, basis, udims):
 
     spec = {}
     for elbl, E in effects.items():
+        if abs(_np.trace(E) - 1.0) < _SPAM_SPEC_TOL:
+            psi = _ot.dmvec_to_state(E.ravel(), tol=_SPAM_SPEC_TOL).ravel()
+            spec[elbl] = [_np.real_if_close(psi)]
+            continue
         E_real_if_close = _np.real_if_close(E.copy())
         evecs, evals, _ = _mt.eigendecomposition(E_real_if_close, assume_hermitian=True)
         spec[elbl] = [_np.real_if_close(evecs[:, k]) for k in range(dim) if evals[k] > 0.5]
@@ -1961,22 +1963,6 @@ def _ideal_povm_specifier(name, povm, basis, udims):
             raise ValueError(f"POVM '{name}' has a zero effect '{elbl}'. A processor spec requires at least "
                              "one pure-state component for each effect.")
     return spec
-
-
-def _rank_one_pure_factor(mx):
-    """
-    Write a `d x d` matrix as `c * outer(u, u.conj())` with `c` real and `u` a unit vector, returning
-    `(c, u)`, or `None` if the matrix isn't Hermitian with exactly one nonzero eigenvalue.
-    """
-    if not _mt.is_hermitian(mx, _SPAM_SPEC_TOL):
-        return None
-    evecs, evals, _ = _mt.eigendecomposition(mx.copy(), assume_hermitian=True)
-    magnitudes = _np.abs(evals)
-    k = int(_np.argmax(magnitudes))
-    others = _np.delete(magnitudes, k)
-    if magnitudes[k] < _SPAM_SPEC_TOL or _np.any(others > _SPAM_SPEC_TOL):
-        return None
-    return evals[k], evecs[:, k]
 
 
 def _ideal_instrument_specifier(name, instrument, basis, udims):
@@ -2207,18 +2193,18 @@ def _ideal_instrument_specifier(name, instrument, basis, udims):
         for phi in inputs.T:
             phi_vec = _np.outer(phi, phi.conj()).ravel()   # vec(Φ)
             output = (M @ phi_vec).reshape(dim, dim)       # G(|φ⟩⟨φ|)
-            factor = _rank_one_pure_factor(output)         # (c, u), or None if G(|φ⟩⟨φ|) isn't c |u⟩⟨u|
-            if factor is None or factor[0] < -_SPAM_SPEC_TOL:
+            try:
+                psi = _ot.dmvec_to_state(output.ravel(), tol=_SPAM_SPEC_TOL).ravel()
+            except ValueError:
                 raise _not_ideal("member '%s' doesn't send each input state to a pure state" % k)
-            c, u = factor
-            psi = _np.sqrt(max(c, 0.0)) * u
             psi_vec = _np.outer(psi, psi.conj()).ravel()   # vec(Ψ)
             rebuilt += _np.outer(psi_vec, phi_vec.conj())  # vec(Ψ) vec(Φ)^†
             terms.append((_np.real_if_close(phi), _np.real_if_close(psi)))
 
         # Test 4.
         if _np.linalg.norm(rebuilt - M) > _SPAM_SPEC_TOL:
-            raise _not_ideal("member '%s' is not a sum of measure-and-prepare terms" % k)
+            raise _not_ideal("member '%s' is not a sum of measure-and-prepare terms (coherent projective "
+                             "instruments are not yet representable)" % k)
         spec[k] = terms
     return spec
 

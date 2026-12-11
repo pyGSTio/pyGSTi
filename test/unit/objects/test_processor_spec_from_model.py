@@ -28,7 +28,7 @@ def _round_trip(pspec):
 class SpamInProcessorSpecTester(BaseCase):
 
     def test_modelpack_specs_are_unchanged(self):
-        # Default names already specify the ideal SPAM, so no non-standard specifiers appear.
+        """Standard modelpacks keep default SPAM names and empty non-standard SPAM dicts."""
         for mp in (smq1Q_XY, smq2Q_XYICNOT):
             pspec = mp.processor_spec()
             self.assertEqual(tuple(pspec.prep_names), ('rho0',))
@@ -37,6 +37,7 @@ class SpamInProcessorSpecTester(BaseCase):
             self.assertEqual(pspec.nonstd_povms, {})
 
     def test_single_active_qubit_design_round_trip(self):
+        """2Q single-active-qubit modelpacks round-trip through GST design spec serialization with matching probabilities."""
         labels = ('Qleft', 'Qright')
         for pack, active, flipped in ((smq2Q_XYI1, labels[0], '10'), (smq2Q_XYI2, labels[1], '01')):
             target = pack.target_model('static', qubit_labels=labels)
@@ -53,6 +54,7 @@ class SpamInProcessorSpecTester(BaseCase):
                     self.assertAlmostEqual(actual[flipped], 1.0)
 
     def test_names_and_specifiers_are_carried(self):
+        """Renamed/custom preps and projective POVMs export to the spec, serialize, and rebuild with identical probabilities."""
         tm = smq1Q_XY.target_model('static')
         tm.povms['Mfoo'] = tm.povms.pop('Mdefault')
         tm.preps['rho1'] = tm.preps['rho0'].copy()  # |0>, under a name that would otherwise mean |1>
@@ -81,6 +83,7 @@ class SpamInProcessorSpecTester(BaseCase):
                     self.assertAlmostEqual(expected[k], actual[k])
 
     def test_statevec_computational_spam(self):
+        """Statevec models export renamed computational-basis preps and POVMs without losing their specifiers."""
         pspec = QubitProcessorSpec(2, ['Gxpi2'], geometry='line', nonstd_preps={'rho0': 'rho2'},
                                    povm_names=['Mread'], nonstd_povms={'Mread': 'Mz'})
         for evotype in ('statevec', 'statevec_slow'):
@@ -93,6 +96,7 @@ class SpamInProcessorSpecTester(BaseCase):
                 self.assertArraysAlmostEqual(rebuilt.preps['rho0'].to_dense(), mdl.preps['rho0'].to_dense())
 
     def test_stabilizer_computational_preps(self):
+        """Compiled stabilizer models export computational-basis preps from stored bits without forming dense states."""
         pytest.importorskip('pygsti.evotypes.stabilizer')
         pspec = QubitProcessorSpec(1, ['Gxpi2'], prep_names=['rho0', 'rho2'], nonstd_preps={'rho2': 'rho1'})
         model = mc.create_explicit_model(pspec, evotype='stabilizer', ideal_gate_type='static clifford')
@@ -101,6 +105,7 @@ class SpamInProcessorSpecTester(BaseCase):
         self.assertEqual(exported.nonstd_preps, {'rho2': 'rho1'})
 
     def test_small_rotations_survive_round_trip(self):
+        """Small-angle pure preps and rotated POVMs aren't snapped to computational basis states during export."""
         theta = 8e-4
         c, s = np.cos(theta), np.sin(theta)
         state = np.array([c, s])
@@ -113,6 +118,7 @@ class SpamInProcessorSpecTester(BaseCase):
                 self.assertAlmostEqual(rebuilt.probabilities(circuit)['0'], mdl.probabilities(circuit)['0'], places=12)
 
     def test_computational_prep_indices(self):
+        """Flat-index ('rho10') and digit-string ('rho_10') computational prep names round-trip on qubits and qudits."""
         qubit = QubitProcessorSpec(1, ['Gxpi2'], prep_names=['rho0', 'rho_1'],
                                    nonstd_preps={'rho0': 'rho1', 'rho_1': 'rho1'})
         qudit = QuditProcessorSpec([0], [11], [], prep_names=['rho_10'], nonstd_preps={'rho_10': 'rho10'},
@@ -127,6 +133,7 @@ class SpamInProcessorSpecTester(BaseCase):
                     self.assertArraysAlmostEqual(mdl.preps[name].to_dense(), rebuilt.preps[name].to_dense())
 
     def test_zero_povm_effect_raises_at_export(self):
+        """Exporting a POVM with an identically zero effect raises ValueError because specs require nonzero components."""
         mdl = smq1Q_XY.target_model('full')
         effects = {k: effect.to_dense() for k, effect in mdl.povms['Mdefault'].items()}
         effects['erasure'] = np.zeros_like(effects['0'])
@@ -135,7 +142,7 @@ class SpamInProcessorSpecTester(BaseCase):
             mdl.create_processor_spec()
 
     def test_non_ideal_spam_raises(self):
-        # Mirrors the error for a gate that isn't unitary.
+        """Depolarized (non-projective) POVMs and mixed preps raise ValueError at export, mirroring non-unitary gates."""
         tm = smq1Q_XY.target_model('full')
         tm.povms['Mdefault'].depolarize(0.1)
         with self.assertRaisesRegex(ValueError, "not projective"):
@@ -147,6 +154,7 @@ class SpamInProcessorSpecTester(BaseCase):
             tm.create_processor_spec()
 
     def test_model_without_spam_gives_spec_without_spam(self):
+        """A model with no preps or POVMs exports empty prep_names and povm_names instead of injecting defaults."""
         tm = smq1Q_XY.target_model('static')
         tm.preps.clear()
         tm.povms.clear()
@@ -156,6 +164,7 @@ class SpamInProcessorSpecTester(BaseCase):
 
     @with_temp_path
     def test_empty_protocol_data_header_with_string_povm_specifier(self, pth):
+        """A renamed computational POVM ('Mz' string specifier) still writes standard bitstring columns in empty datasets."""
         tm = smq1Q_XY.target_model('static')
         tm.povms['Mfoo'] = tm.povms.pop('Mdefault')
         pspec = tm.create_processor_spec()
@@ -170,6 +179,7 @@ class SpamInProcessorSpecTester(BaseCase):
 class DictPovmSpecifierTester(BaseCase):
 
     def test_multi_component_effects(self):
+        """A dict POVM specifier with multi-vector (rank-2) effects builds the corresponding summed projectors."""
         e = np.identity(4)
         pspec = QubitProcessorSpec(2, ['Gxpi2'], geometry='line', povm_names=['Mpar'],
                                    nonstd_povms={'Mpar': {'even': [e[0], e[3]], 'odd': [e[1], e[2]]}})
@@ -196,6 +206,7 @@ class InstrumentsInProcessorSpecTester(BaseCase):
                 self.assertArraysAlmostEqual(member.to_dense(), rebuilt.instruments[name][k].to_dense())
 
     def test_computational_instrument(self):
+        """Standard 'Iz' exports with an empty nonstd_instruments dict, while a renamed copy exports as 'Iz'."""
         mdl, rebuilt = self._round_trip_model(QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Iz']))
         self.assertEqual(mdl.create_processor_spec().nonstd_instruments, {})
         self.assertSameInstruments(mdl, rebuilt)
@@ -204,6 +215,7 @@ class InstrumentsInProcessorSpecTester(BaseCase):
         self.assertEqual(mdl.create_processor_spec().nonstd_instruments, {Label('Imeas'): 'Iz'})
 
     def test_measure_and_prepare_instruments(self):
+        """Measure-and-prepare instruments (reset, Z/X parity, parity-reset) round-trip through export and serialization."""
         p, m = np.array([1, 1]) / np.sqrt(2), np.array([1, -1]) / np.sqrt(2)
         pp, mm, pm, mp = np.kron(p, p), np.kron(m, m), np.kron(p, m), np.kron(m, p)
         cases = [
@@ -223,6 +235,7 @@ class InstrumentsInProcessorSpecTester(BaseCase):
             self.assertSameInstruments(*self._round_trip_model(pspec))
 
     def test_prefixed_measure_and_reset_pair(self):
+        """A ('E1', 'rho0') instrument pair detects |1> and prepares |0> (and annihilates |0>), directly and after JSON round-trip."""
         for member_spec in (('E1', 'rho0'), [('E1', 'rho0')]):
             with self.subTest(spec=member_spec):
                 pspec = QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Ireset'],
@@ -235,6 +248,7 @@ class InstrumentsInProcessorSpecTester(BaseCase):
                     self.assertArraysAlmostEqual(member @ zero, np.zeros_like(zero))
 
     def test_exported_reset_pair_has_measured_state_first(self):
+        """Exporting an independently constructed reset superoperator puts the measured state first and prepared state second."""
         mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2']))
         zero, one = (mdl.povms['Mdefault'][k].to_dense().ravel() for k in ('0', '1'))
         mdl.instruments['Ireset'] = Instrument({'zero': np.outer(zero, zero), 'one': np.outer(zero, one)})
@@ -244,6 +258,7 @@ class InstrumentsInProcessorSpecTester(BaseCase):
         self.assertArraysAlmostEqual(np.outer(prepared, prepared.conj()), np.diag([1, 0]))
 
     def test_unread_y_measurement_preserves_y_eigenstates(self):
+        """Constructing a complex-ket Y-basis instrument conjugates the effect vector so Y eigenstates are preserved, not flipped."""
         y_plus = np.array([1, 1j]) / np.sqrt(2)
         y_minus = y_plus.conj()
         spec = {'unread': [(y_plus, y_plus), (y_minus, y_minus)]}
@@ -255,12 +270,14 @@ class InstrumentsInProcessorSpecTester(BaseCase):
             self.assertArraysAlmostEqual(member @ projector, projector)
 
     def test_empty_instrument_raises_at_export(self):
+        """Exporting an instrument with zero members raises ValueError because it is not trace preserving."""
         mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2']))
         mdl.instruments['Iempty'] = Instrument({}, evotype=mdl.evotype, state_space=mdl.state_space)
         with self.assertRaisesRegex(ValueError, "Instrument 'Iempty'.*not trace preserving"):
             mdl.create_processor_spec()
 
     def test_zero_instrument_member_raises_at_export(self):
+        """Exporting an instrument with an identically zero member raises ValueError."""
         mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Iz']))
         members = {k: member.to_dense() for k, member in mdl.instruments['Iz'].items()}
         members['erasure'] = np.zeros_like(members['0'])
@@ -269,6 +286,7 @@ class InstrumentsInProcessorSpecTester(BaseCase):
             mdl.create_processor_spec()
 
     def test_non_ideal_instruments_raise(self):
+        """Lossy (non-TP) instruments and coherent rank-2 projective (Lueders) instruments raise ValueError at export."""
         mdl = mc.create_explicit_model(QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Iz']))
         lossy = Instrument({k: 0.9 * v.to_dense() for k, v in mdl.instruments['Iz'].items()})
         mdl.instruments['Iz'] = lossy
@@ -288,7 +306,7 @@ class InstrumentsInProcessorSpecTester(BaseCase):
 class InstrumentSpecSerializationTester(BaseCase):
 
     def test_single_term_members(self):
-        # A member given by one (effect, prep) pair used to come back as a dense operator.
+        """Single-term (effect, prep) instrument members survive JSON serialization as pair lists rather than dense ops."""
         spec = {'p0': [('0', '0')], 'p1': [('1', '0')]}
         pspec = QubitProcessorSpec(1, ['Gxpi2'], instrument_names=['Ireset'], nonstd_instruments={'Ireset': spec})
         loaded = _round_trip(pspec)
